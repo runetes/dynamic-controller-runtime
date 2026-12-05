@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # setup-envtest and the etcd/kube-apiserver binaries; a runner without a
+      # cache service only warns and downloads them again.
+      - uses: actions/cache@v6
+        with:
+          path: bin
+          key: envtest-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile') }}
+
+      - name: No controller-runtime in the dependency graph
+        run: make check-deps
+
+      - name: gofmt, vet and race tests against envtest
+        run: make test GOTEST_FLAGS=-v
