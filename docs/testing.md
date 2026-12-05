@@ -27,7 +27,11 @@ being gone as soon as the call returns (the test counts the cache's live
 watches; a failed `Release` still counts) and, for an informer nobody else
 uses, by `ActiveInformers()` no longer listing it. Its reconciler's call count
 then stays flat while other controllers reconcile the objects created
-afterwards, the positive control.
+afterwards, the positive control; for the ServiceAccounts only the stopped
+controller watched, a short-lived `sa-witness` controller is that control.
+Each test ends with a call-count check on the reconciler that must have
+stayed silent, so a stray delivery that came after the ordered checks still
+fails it.
 
 | Item | Covered by | Gap |
 | --- | --- | --- |
@@ -43,16 +47,27 @@ afterwards, the positive control.
 
 ## Informers per GVK
 
+`pkg/builder/informers_envtest_test.go` reads the manager's cache through
+`Cache.Informers()`: each check asserts the exact set of running informers,
+each one synced and held by the expected number of watches, and that
+`ActiveInformers()` agrees. Kinds are distinct (ConfigMap, Secret,
+ServiceAccount, Service), so a count names the watch it comes from. A
+controller starts asynchronously, so its informers are awaited; `Watch` on a
+running controller returns once synced, and `Unwatch`, `StopController` and
+`RemoveController` return once their watches are released and an informer
+left without one has stopped, so those are checked as soon as the call
+returns.
+
 | Item | Covered by | Gap |
 | --- | --- | --- |
-| The `For` GVK has a running informer once the controller started | `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`ActiveInformers` after `StartController`, watch made with `source.KindGVK`, not `builder.For`) | L9c: through `builder.For` |
-| Each `Owns` GVK has a running informer once started | none (the builder test owns the `For` kind and never reads the registry) | L9c, with an `Owns` GVK distinct from `For` |
-| Each `Watches` GVK has a running informer once started | none at builder level | L9c |
-| An `Owns` or `Watches` added to a live controller on a GVK nobody watches yet starts that GVK's informer | none: the only runtime-added watch (`pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking`) reuses the ConfigMap GVR another watch already holds | L9c |
-| Removing the last runtime-added watch of a GVK stops its informer while the controller keeps running | none: the tests that empty the registry stop the whole controller or manager | L9c |
-| Each of those informers is synced once its watch started | `pkg/cache:TestAcquireSharesOneInformerPerGVR` (`Registration.HasSynced`, fake client); the registry exposes no sync state | L9c, through the inspection API below |
-| An informer stops when its last user goes | `pkg/cache:TestReleasingTheLastWatchStopsAndRemovesTheInformer` (informer `IsStopped`, registry empty); `pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking` (controller stop empties the registry); `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`StopController`, `RemoveController`); `pkg/manager:TestGracefulShutdownLetsTheInFlightReconcileFinishWithinTheTimeout` (manager stop) | L9c: with several GVKs, removing one `Owns`/`Watches` stops that GVK's informer only |
-| A GVK shared by two users keeps its informer until both are gone | `pkg/cache:TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther` (two registrations); `pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking` (two watches of one controller) | L9c: two controllers sharing a GVK, one stopped or removed, with the watch count checked |
+| The `For` GVK has a running informer once the controller started | `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (`builder.For`, one watch, synced); `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`ActiveInformers` after `StartController`, `source.KindGVK`) | |
+| Each `Owns` GVK has a running informer once started | `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (an `Owns` Secret next to a `For` ConfigMap) | |
+| Each `Watches` GVK has a running informer once started | `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (two `Watches`, ServiceAccount and Service, one informer and one watch each) | |
+| An `Owns` or `Watches` added to a live controller on a GVK nobody watches yet starts that GVK's informer | `pkg/builder:TestWatchesAddedToALiveControllerStartTheirInformersAndRemovingOneStopsOnlyItsOwn` (an `Owns`-style ServiceAccount watch, then Secret and Service watches, each informer listed and synced once `Watch` returns) | |
+| Removing the last runtime-added watch of a GVK stops its informer while the controller keeps running | `pkg/builder:TestWatchesAddedToALiveControllerStartTheirInformersAndRemovingOneStopsOnlyItsOwn` (each `Unwatch` drops its informer at once; the controller then reconciles new ConfigMaps and owned ServiceAccounts) | |
+| Each of those informers is synced once its watch started | the three `pkg/builder` tests above (`InformerInfo.Synced`); `pkg/cache:TestInformersReportEachRunningInformersWatchCountAndSyncState`, `pkg/cache:TestInformersReportAnInformerThatHasNotListedYetAsNotSynced` (fake client: synced after `Acquire`, not synced while the list blocks) | |
+| An informer stops when its last user goes | `pkg/builder:TestWatchesAddedToALiveControllerStartTheirInformersAndRemovingOneStopsOnlyItsOwn` (with four GVKs, removing the Secret watch stops the Secret informer only, then the others one by one); `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (`StopController` stops all four); `pkg/cache:TestReleasingTheLastWatchStopsAndRemovesTheInformer` (informer `IsStopped`, registry empty); `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`StopController`, `RemoveController`); `pkg/manager:TestGracefulShutdownLetsTheInFlightReconcileFinishWithinTheTimeout` (manager stop) | |
+| A GVK shared by two users keeps its informer until both are gone | `pkg/builder:TestAKindSharedByTwoControllersKeepsItsInformerUntilBothAreGone` (two controllers on Secrets: after `StopController` and after `RemoveController` of one, the informer stays with one watch and delivers to the other; removing the second stops it); `pkg/cache:TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther` (two registrations); `pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking` (two watches of one controller) | |
 
 ## Concurrency
 
@@ -66,9 +81,9 @@ afterwards, the positive control.
 ## Informer inspection API
 
 `cache.Cache.ActiveInformers()` lists, sorted, the GroupVersionResources whose
-informer runs, and `manager.GetCache()` reaches it. It carries neither the
-number of watches holding each informer nor whether the informer has synced:
-`Registration.HasSynced` is per watch and the `pkg/cache` tests read the
-informer through unexported fields. L9c adds a test-visible inspection that
-returns, per active GVR, its watch count and its sync state, and lists it in
-`docs/migration.md` as an addition controller-runtime does not have.
+informer runs, and `cache.Cache.Informers()` describes each of them as an
+`InformerInfo`: its `GVR`, the number of `Watches` holding it (counting an
+`Acquire` still waiting for the initial list) and whether it has `Synced`.
+Both read one consistent snapshot under the cache's lock, are safe for
+concurrent use, and `manager.GetCache()` reaches them. `docs/migration.md`
+lists both as additions controller-runtime does not have.

@@ -77,6 +77,8 @@ func (c *fakeCache) Release(reg *cache.Registration) error {
 
 func (c *fakeCache) ActiveInformers() []schema.GroupVersionResource { return nil }
 
+func (c *fakeCache) Informers() []cache.InformerInfo { return nil }
+
 func (c *fakeCache) RESTMapper() meta.RESTMapper { return c.mapper }
 
 // add delivers obj to every handler currently registered.

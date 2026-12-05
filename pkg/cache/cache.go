@@ -66,9 +66,24 @@ type Cache interface {
 	Release(reg *Registration) error
 	// ActiveInformers lists the resources whose informer is running.
 	ActiveInformers() []schema.GroupVersionResource
+	// Informers describes each running informer, sorted by resource as
+	// ActiveInformers is.
+	Informers() []InformerInfo
 	// RESTMapper is the mapper sources use to turn a GroupVersionKind into
 	// the GroupVersionResource they acquire.
 	RESTMapper() meta.RESTMapper
+}
+
+// InformerInfo describes one running informer at the time Cache.Informers
+// was called.
+type InformerInfo struct {
+	// GVR is the resource the informer lists and watches.
+	GVR schema.GroupVersionResource
+	// Watches is the number of registrations holding the informer, counting
+	// those whose Acquire still waits for the initial list.
+	Watches int
+	// Synced reports whether the informer has completed its initial list.
+	Synced bool
 }
 
 // Registration is one watch: an event handler added to a shared informer.
@@ -241,8 +256,21 @@ func (c *informerCache) ActiveInformers() []schema.GroupVersionResource {
 	for gvr := range c.informers {
 		gvrs = append(gvrs, gvr)
 	}
-	slices.SortFunc(gvrs, func(a, b schema.GroupVersionResource) int {
-		return strings.Compare(a.String(), b.String())
-	})
+	slices.SortFunc(gvrs, compareGVR)
 	return gvrs
+}
+
+func (c *informerCache) Informers() []InformerInfo {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	infos := make([]InformerInfo, 0, len(c.informers))
+	for gvr, shared := range c.informers {
+		infos = append(infos, InformerInfo{GVR: gvr, Watches: len(shared.watches), Synced: shared.informer.HasSynced()})
+	}
+	slices.SortFunc(infos, func(a, b InformerInfo) int { return compareGVR(a.GVR, b.GVR) })
+	return infos
+}
+
+func compareGVR(a, b schema.GroupVersionResource) int {
+	return strings.Compare(a.String(), b.String())
 }

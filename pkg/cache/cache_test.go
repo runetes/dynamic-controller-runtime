@@ -50,6 +50,55 @@ func TestAcquireSharesOneInformerPerGVR(t *testing.T) {
 	assert.Empty(t, c.ActiveInformers())
 }
 
+func TestInformersReportEachRunningInformersWatchCountAndSyncState(t *testing.T) {
+	c, _ := fakeCache(t)
+	first, err := c.Acquire(t.Context(), configMaps, noopHandler())
+	require.NoError(t, err)
+	second, err := c.Acquire(t.Context(), configMaps, noopHandler())
+	require.NoError(t, err)
+	other, err := c.Acquire(t.Context(), secrets, noopHandler())
+	require.NoError(t, err)
+
+	assert.Equal(t, []InformerInfo{
+		{GVR: configMaps, Watches: 2, Synced: true},
+		{GVR: secrets, Watches: 1, Synced: true},
+	}, c.Informers())
+
+	require.NoError(t, c.Release(first))
+	assert.Equal(t, []InformerInfo{
+		{GVR: configMaps, Watches: 1, Synced: true},
+		{GVR: secrets, Watches: 1, Synced: true},
+	}, c.Informers(), "once one of two watches is released")
+
+	require.NoError(t, c.Release(other))
+	assert.Equal(t, []InformerInfo{{GVR: configMaps, Watches: 1, Synced: true}}, c.Informers(), "once the last secrets watch is released")
+	require.NoError(t, c.Release(second))
+	assert.Empty(t, c.Informers())
+}
+
+func TestInformersReportAnInformerThatHasNotListedYetAsNotSynced(t *testing.T) {
+	c, client := fakeCache(t)
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	client.PrependReactor("list", "configmaps", func(k8stesting.Action) (bool, runtime.Object, error) {
+		<-unblock
+		return true, &metav1.PartialObjectMetadataList{}, nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	acquired := make(chan error, 1)
+	go func() {
+		_, err := c.Acquire(ctx, configMaps, noopHandler())
+		acquired <- err
+	}()
+
+	assert.EventuallyWithT(t, func(collect *assert.CollectT) {
+		assert.Equal(collect, []InformerInfo{{GVR: configMaps, Watches: 1, Synced: false}}, c.Informers())
+	}, 5*time.Second, 10*time.Millisecond)
+	cancel()
+	assert.ErrorIs(t, <-acquired, context.Canceled)
+	assert.Empty(t, c.Informers())
+}
+
 func TestReleaseTwiceIsANoOp(t *testing.T) {
 	c, _ := fakeCache(t)
 	kept, err := c.Acquire(t.Context(), configMaps, noopHandler())
@@ -107,6 +156,9 @@ func TestConcurrentAcquireAndReleaseLeaveNoInformer(t *testing.T) {
 					return
 				}
 				_ = c.ActiveInformers()
+				for _, info := range c.Informers() {
+					assert.Positive(t, info.Watches, "%s is listed with no watch", info.GVR)
+				}
 				assert.NoError(t, c.Release(r))
 			}
 		})
@@ -114,4 +166,5 @@ func TestConcurrentAcquireAndReleaseLeaveNoInformer(t *testing.T) {
 	wg.Wait()
 
 	assert.Empty(t, c.ActiveInformers())
+	assert.Empty(t, c.Informers())
 }

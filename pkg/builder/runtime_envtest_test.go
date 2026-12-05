@@ -52,10 +52,12 @@ import (
 var (
 	secretGVK         = schema.GroupVersionKind{Version: "v1", Kind: "Secret"}
 	serviceAccountGVK = schema.GroupVersionKind{Version: "v1", Kind: "ServiceAccount"}
+	serviceGVK        = schema.GroupVersionKind{Version: "v1", Kind: "Service"} // watched, never created
 	resourceOf        = map[schema.GroupVersionKind]schema.GroupVersionResource{
 		configMapGVK:      configMaps,
 		secretGVK:         {Version: "v1", Resource: "secrets"},
 		serviceAccountGVK: {Version: "v1", Resource: "serviceaccounts"},
+		serviceGVK:        {Version: "v1", Resource: "services"},
 	}
 	// oneWorker makes a controller's reconciles follow its queue's FIFO order.
 	oneWorker = controller.Options{MaxConcurrentReconciles: 1}
@@ -257,6 +259,7 @@ func TestControllersBuiltOnARunningManagerReconcileObjectsCreatedAfterwards(t *t
 		Watches(secretGVK, &handler.EnqueueRequestForObject{}).
 		Complete(d.reconciler("a")))
 	require.NoError(t, builder.ControllerManagedBy(m).Named("b").
+		WithOptions(oneWorker).
 		For(secretGVK).
 		Complete(d.reconciler("b")))
 
@@ -270,6 +273,13 @@ func TestControllersBuiltOnARunningManagerReconcileObjectsCreatedAfterwards(t *t
 	cluster.createOwned(t, "sa-2", "owner-2") // sentinel through a's Owns watch
 	d.await(t, to("a", "owner-1"), to("a", "owner-2"))
 	d.assertNone(t, to("a", "sa-1")) // Owns enqueues the owner, not the object
+
+	// b watches Secrets only: a sentinel through its watch, created after
+	// every ConfigMap and ServiceAccount, finds it called for Secrets alone.
+	cluster.create(t, secretGVK, "secret-2")
+	d.await(t, to("b", "secret-2"), to("a", "secret-2"))
+	d.assertNone(t, to("b", "cm-1"), to("b", "sa-1"), to("b", "sa-2"), to("b", "owner-1"), to("b", "owner-2"))
+	assert.Equal(t, 2, d.callsTo("b"), "calls to b, one per Secret")
 }
 
 func TestALiveControllerGainsAndLosesAWatchesAndAnOwnsWatch(t *testing.T) {
@@ -310,6 +320,9 @@ func TestALiveControllerGainsAndLosesAWatchesAndAnOwnsWatch(t *testing.T) {
 	// still holds, so secret-2, created afterwards, never reaches it.
 	require.NoError(t, a.Unwatch(secrets))
 	assert.Equal(t, 1, regs.count(secretGVK), "a's Secret watch is still registered")
+	// Every event a's watches delivered so far is reconciled: one worker on a
+	// FIFO queue reached owner-1b last.
+	callsToA := d.callsTo("a")
 	cluster.create(t, secretGVK, "secret-2")
 	cluster.create(t, configMapGVK, "cm-2")
 	d.await(t, to("b", "secret-2"), to("a", "cm-2"))
@@ -321,6 +334,7 @@ func TestALiveControllerGainsAndLosesAWatchesAndAnOwnsWatch(t *testing.T) {
 	cluster.create(t, configMapGVK, "cm-3")
 	d.await(t, to("b", "sa-2"), to("a", "cm-3"))
 	d.assertNone(t, to("a", "owner-2"))
+	assert.Equal(t, callsToA+2, d.callsTo("a"), "calls to a since its Secret watch went: cm-2 and cm-3 only")
 }
 
 func TestStoppedAndRemovedControllersReceiveNoEventWhileTheOtherKeepsReconciling(t *testing.T) {
@@ -341,6 +355,18 @@ func TestStoppedAndRemovedControllersReceiveNoEventWhileTheOtherKeepsReconciling
 		Complete(d.reconciler("witness")))
 	withA := watches{configMapGVK: 2, secretGVK: 2, serviceAccountGVK: 1}
 	withoutA := watches{configMapGVK: 1, secretGVK: 1}
+	// serviceAccountReached is the positive control for the ServiceAccount
+	// name nobody but a watches: a short-lived controller reconciles it, and
+	// the ServiceAccount informer stops again once that controller is gone.
+	serviceAccountReached := func(name string) {
+		t.Helper()
+		require.NoError(t, builder.ControllerManagedBy(m).Named("sa-witness").
+			For(serviceAccountGVK).
+			Complete(d.reconciler("sa-witness")))
+		d.await(t, to("sa-witness", name))
+		require.NoError(t, m.RemoveController("sa-witness"))
+		regs.assertWatches(t, withoutA)
+	}
 	cluster.create(t, secretGVK, "secret-1")
 	cluster.create(t, configMapGVK, "cm-1")
 	cluster.create(t, serviceAccountGVK, "sa-1")
@@ -358,6 +384,7 @@ func TestStoppedAndRemovedControllersReceiveNoEventWhileTheOtherKeepsReconciling
 	cluster.create(t, configMapGVK, "cm-2")
 	cluster.create(t, serviceAccountGVK, "sa-2")
 	d.await(t, to("b", "secret-2"), to("witness", "cm-2"))
+	serviceAccountReached("sa-2")
 	assert.Equal(t, callsToA, d.callsTo("a"), "calls to the stopped a")
 
 	require.NoError(t, m.StartController("a"))
@@ -373,6 +400,7 @@ func TestStoppedAndRemovedControllersReceiveNoEventWhileTheOtherKeepsReconciling
 	cluster.create(t, configMapGVK, "cm-5")
 	cluster.create(t, serviceAccountGVK, "sa-5")
 	d.await(t, to("b", "secret-5"), to("witness", "cm-5"))
+	serviceAccountReached("sa-5")
 	assert.Equal(t, callsToA, d.callsTo("a"), "calls to the removed a")
 
 	// The freed name holds a new controller; the removed one stays silent.

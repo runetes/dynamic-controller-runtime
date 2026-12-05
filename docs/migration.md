@@ -202,6 +202,10 @@ than reading objects.
   `RemoveInformer` stops one regardless of who uses it.
 - `ActiveInformers()` (named after crossplane's informer-tracking cache) lists the
   running informers.
+- `Informers()` is an addition: one `InformerInfo{GVR, Watches, Synced}` per
+  running informer, sorted as `ActiveInformers()`, giving the number of watches
+  holding it and whether it has listed once, so tests and operators can check
+  that an informer starts, is shared and stops with its last watch.
 - `RESTMapper()` is an addition: the mapper Kind sources resolve a
   GroupVersionKind with (upstream resolves inside `GetInformer`).
 - `Options` holds only `HTTPClient`, `SyncPeriod` (default 10 hours, as
