@@ -1,0 +1,130 @@
+// no-domain-slice: package paths mirror controller-runtime's so migrating is an import-path change.
+package cache
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
+	toolscache "k8s.io/client-go/tools/cache"
+
+	"github.com/runetes/dynamic-controller-runtime/internal/testenv"
+)
+
+const eventTimeout = 10 * time.Second
+
+// recorder is an event handler that reports the name of every added object.
+type recorder struct{ added chan string }
+
+func newRecorder() *recorder { return &recorder{added: make(chan string, 100)} }
+
+func (r *recorder) handler() toolscache.ResourceEventHandler {
+	return toolscache.ResourceEventHandlerFuncs{AddFunc: func(obj any) {
+		if m, err := meta.Accessor(obj); err == nil {
+			r.added <- m.GetName()
+		}
+	}}
+}
+
+// waitFor fails t unless name is added within eventTimeout; other names are skipped.
+func (r *recorder) waitFor(t *testing.T, name string) {
+	t.Helper()
+	deadline := time.After(eventTimeout)
+	for {
+		select {
+		case got := <-r.added:
+			if got == name {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("no add event for %q within %s", name, eventTimeout)
+		}
+	}
+}
+
+func (r *recorder) assertNothingAdded(t *testing.T) {
+	t.Helper()
+	select {
+	case got := <-r.added:
+		t.Errorf("released handler still received an add event for %q", got)
+	default:
+	}
+}
+
+type cluster struct {
+	cache  *informerCache
+	client dynamic.Interface
+}
+
+func startCluster(t *testing.T) cluster {
+	t.Helper()
+	cfg := testenv.Start(t)
+	c, err := New(cfg, Options{})
+	require.NoError(t, err)
+	return cluster{cache: c.(*informerCache), client: dynamic.NewForConfigOrDie(cfg)}
+}
+
+func (c cluster) createConfigMap(t *testing.T, name string) {
+	t.Helper()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata":   map[string]any{"name": name, "namespace": metav1.NamespaceDefault},
+	}}
+	_, err := c.client.Resource(configMaps).Namespace(metav1.NamespaceDefault).Create(t.Context(), obj, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
+func TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther(t *testing.T) {
+	c := startCluster(t)
+	released, kept := newRecorder(), newRecorder()
+	releasedReg, err := c.cache.Acquire(t.Context(), configMaps, released.handler())
+	require.NoError(t, err)
+	keptReg, err := c.cache.Acquire(t.Context(), configMaps, kept.handler())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(keptReg) })
+	require.Same(t, releasedReg.shared, keptReg.shared, "both watches share one informer")
+
+	c.createConfigMap(t, "before-release")
+	released.waitFor(t, "before-release")
+	kept.waitFor(t, "before-release")
+
+	require.NoError(t, c.cache.Release(releasedReg))
+	c.createConfigMap(t, "after-release")
+
+	kept.waitFor(t, "after-release")
+	released.assertNothingAdded(t)
+	assert.Equal(t, []schema.GroupVersionResource{configMaps}, c.cache.ActiveInformers())
+	assert.False(t, keptReg.shared.informer.IsStopped())
+}
+
+func TestReleasingTheLastWatchStopsAndRemovesTheInformer(t *testing.T) {
+	c := startCluster(t)
+	first, err := c.cache.Acquire(t.Context(), configMaps, newRecorder().handler())
+	require.NoError(t, err)
+	second, err := c.cache.Acquire(t.Context(), configMaps, newRecorder().handler())
+	require.NoError(t, err)
+	informer := first.shared.informer
+
+	require.NoError(t, c.cache.Release(first))
+	assert.False(t, informer.IsStopped(), "the second watch still holds the informer")
+
+	require.NoError(t, c.cache.Release(second))
+	assert.True(t, informer.IsStopped(), "Release of the last watch returns once the informer stopped")
+	assert.Empty(t, c.cache.ActiveInformers())
+
+	// A later Acquire starts a fresh informer, which delivers events again.
+	again := newRecorder()
+	reg, err := c.cache.Acquire(t.Context(), configMaps, again.handler())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(reg) })
+	assert.NotSame(t, informer, reg.shared.informer)
+	c.createConfigMap(t, "after-restart")
+	again.waitFor(t, "after-restart")
+}

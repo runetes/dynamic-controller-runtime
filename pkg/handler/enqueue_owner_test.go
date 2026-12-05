@@ -178,6 +178,17 @@ func TestEnqueueRequestForOwnerReadsTheGVKOfAMetadataOwnerType(t *testing.T) {
 	assert.Equal(t, []reconcile.Request{request("ns", "set-a"), request("ns", "set-b")}, drain(q))
 }
 
+func TestEnqueueRequestForOwnerOnlyControllerOwnerOfUnstructuredObject(t *testing.T) {
+	owner := &unstructured.Unstructured{}
+	owner.SetGroupVersionKind(anySetGVK)
+	h := handler.EnqueueRequestForOwner(nil, testMapper(), owner, handler.OnlyControllerOwner())
+	q := newQueue(t)
+
+	h.Create(context.Background(), event.CreateEvent{Object: unstructuredItem(controlledAndSharedOwners()...)}, q)
+
+	assert.Equal(t, []reconcile.Request{request("ns", "set-a")}, drain(q))
+}
+
 func TestEnqueueRequestForOwnerResolvesATypedOwnerThroughTheScheme(t *testing.T) {
 	scheme := runtime.NewScheme()
 	assert.NoError(t, appsv1.AddToScheme(scheme))

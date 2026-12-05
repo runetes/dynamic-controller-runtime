@@ -3,8 +3,32 @@
 Reference: `sigs.k8s.io/controller-runtime` v0.25.3. Migrating is mostly an
 import-path change, from `sigs.k8s.io/controller-runtime/pkg/<name>` to
 `github.com/runetes/dynamic-controller-runtime/pkg/<name>`. This page lists every
-other difference and why. Later iterations add `source`, `controller`, `builder`,
-`manager` and `cache`, and the ported example that keeps this page honest.
+other difference and why. Later iterations add `source`, `controller`, `builder`
+and `manager`, and the ported example that keeps this page honest.
+
+## cache
+
+The package keeps upstream's name and `New(cfg *rest.Config, opts Options) (Cache, error)`
+signature, but its `Cache` is a different interface: it hands out watches rather
+than reading objects.
+
+- `Cache` holds metadata-only informers, one per GroupVersionResource across all
+  namespaces. Handlers receive `*metav1.PartialObjectMetadata`. Upstream's
+  `client.Reader` methods (`Get`, `List`), `GetInformer`, `GetInformerForKind`,
+  `RemoveInformer`, `IndexField`, `Start` and `WaitForCacheSync` are absent: the
+  library ships no client, and an informer belongs to the watches holding it rather
+  than to the cache.
+- `Acquire(ctx, gvr, handler)` and `Release(reg)` are additions. Acquire starts
+  the GVR's informer on first use and returns once the handler has the initial
+  list. Release removes that watch's handler and stops the informer when no watch is
+  left. Upstream never stops an informer that a source uses, and its
+  `RemoveInformer` stops one regardless of who uses it.
+- `ActiveInformers()` (named after crossplane's informer-tracking cache) lists the
+  running informers.
+- `Options` holds only `HTTPClient` and `SyncPeriod` (default 10 hours, as
+  upstream). There is no `Scheme`, `Mapper`, `DefaultNamespaces`, `ByObject`,
+  label or field selector, transform or `DefaultUnsafeDisableDeepCopy`: informers
+  are keyed by GVR, watch every namespace and hold metadata only.
 
 ## client
 

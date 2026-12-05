@@ -1,0 +1,219 @@
+// no-domain-slice: package paths mirror controller-runtime's so migrating is an import-path change.
+
+// Package cache runs one metadata-only informer per GroupVersionResource,
+// shared by every watch on that resource and stopped when the last one is
+// released.
+//
+// The reference counting follows kro v0.10.0 pkg/watch/manager.go
+// (EnsureWatch/ReleaseWatch), and removing a watch's own event handler from the
+// shared informer follows crossplane v2.5.0 internal/engine/source.go
+// (StoppableSource.Stop); both Apache-2.0, see NOTICE.
+package cache
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/metadata/metadatainformer"
+	"k8s.io/client-go/rest"
+	toolscache "k8s.io/client-go/tools/cache"
+)
+
+// defaultSyncPeriod is controller-runtime's default resync period.
+const defaultSyncPeriod = 10 * time.Hour
+
+// Options configures the informers New creates.
+type Options struct {
+	// HTTPClient is the client the metadata client uses; nil builds one from
+	// the rest.Config.
+	HTTPClient *http.Client
+	// SyncPeriod is how often every informer redelivers each object as an
+	// update; nil means 10 hours, as in controller-runtime.
+	SyncPeriod *time.Duration
+}
+
+// Cache hands out watches on metadata-only informers, one informer per
+// GroupVersionResource across all namespaces. Objects delivered to handlers are
+// *metav1.PartialObjectMetadata (or a toolscache.DeletedFinalStateUnknown
+// wrapping one on delete). Safe for concurrent use.
+type Cache interface {
+	// Acquire adds handler to the informer for gvr, starting that informer if
+	// no watch holds it, and returns once handler has received the initial
+	// list. When ctx ends first it releases the watch and returns ctx's error;
+	// a resource the API server does not serve therefore blocks until ctx ends.
+	Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error)
+	// Release removes reg's handler from its informer and, when reg was the
+	// last watch on it, stops the informer and returns once it has stopped.
+	// Releasing reg again is a no-op. Never call it from a handler of the
+	// informer it releases: stopping waits for that handler to return.
+	Release(reg *Registration) error
+	// ActiveInformers lists the resources whose informer is running.
+	ActiveInformers() []schema.GroupVersionResource
+}
+
+// Registration is one watch: an event handler added to a shared informer.
+type Registration struct {
+	gvr      schema.GroupVersionResource
+	owner    *informerCache
+	shared   *sharedInformer
+	handler  toolscache.ResourceEventHandlerRegistration
+	released bool // guarded by owner.mu
+}
+
+// GVR is the resource this watch observes.
+func (r *Registration) GVR() schema.GroupVersionResource { return r.gvr }
+
+// HasSynced reports whether the handler has received the informer's initial list.
+func (r *Registration) HasSynced() bool { return r.handler.HasSynced() }
+
+// sharedInformer is the informer of one GVR and the watches holding it.
+type sharedInformer struct {
+	informer toolscache.SharedIndexInformer
+	cancel   context.CancelFunc
+	stopped  chan struct{} // closed when the informer's Run returns
+	watches  map[*Registration]struct{}
+}
+
+// New returns a Cache whose informers read metadata through cfg.
+func New(cfg *rest.Config, opts Options) (Cache, error) {
+	var (
+		client metadata.Interface
+		err    error
+	)
+	if opts.HTTPClient != nil {
+		client, err = metadata.NewForConfigAndClient(cfg, opts.HTTPClient)
+	} else {
+		client, err = metadata.NewForConfig(cfg)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("metadata client: %w", err)
+	}
+	resync := defaultSyncPeriod
+	if opts.SyncPeriod != nil {
+		resync = *opts.SyncPeriod
+	}
+	return newInformerCache(client, resync), nil
+}
+
+type informerCache struct {
+	client metadata.Interface
+	resync time.Duration
+
+	mu        sync.Mutex
+	informers map[schema.GroupVersionResource]*sharedInformer
+}
+
+func newInformerCache(client metadata.Interface, resync time.Duration) *informerCache {
+	return &informerCache{
+		client:    client,
+		resync:    resync,
+		informers: make(map[schema.GroupVersionResource]*sharedInformer),
+	}
+}
+
+func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error) {
+	reg, err := c.register(gvr, handler)
+	if err != nil {
+		return nil, err
+	}
+	if !toolscache.WaitForCacheSync(ctx.Done(), reg.HasSynced) {
+		return nil, errors.Join(fmt.Errorf("wait for the %s informer to sync: %w", gvr, context.Cause(ctx)), c.Release(reg))
+	}
+	return reg, nil
+}
+
+// register adds handler under the lock, so that no Release can stop the
+// informer between its lookup and the handler joining it.
+func (c *informerCache) register(gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	shared, ok := c.informers[gvr]
+	if !ok {
+		shared = c.start(gvr)
+	}
+	handle, err := shared.informer.AddEventHandler(handler)
+	if err != nil {
+		if !ok {
+			c.stopLocked(gvr, shared)
+		}
+		return nil, fmt.Errorf("add an event handler to the %s informer: %w", gvr, err)
+	}
+	reg := &Registration{gvr: gvr, owner: c, shared: shared, handler: handle}
+	shared.watches[reg] = struct{}{}
+	return reg, nil
+}
+
+func (c *informerCache) start(gvr schema.GroupVersionResource) *sharedInformer {
+	informer := metadatainformer.NewFilteredMetadataInformer(c.client, gvr, metav1.NamespaceAll, c.resync,
+		toolscache.Indexers{toolscache.NamespaceIndex: toolscache.MetaNamespaceIndexFunc}, nil).Informer()
+	ctx, cancel := context.WithCancel(context.Background())
+	shared := &sharedInformer{
+		informer: informer,
+		cancel:   cancel,
+		stopped:  make(chan struct{}),
+		watches:  make(map[*Registration]struct{}),
+	}
+	go func() {
+		defer close(shared.stopped)
+		informer.RunWithContext(ctx)
+	}()
+	c.informers[gvr] = shared
+	return shared
+}
+
+// stopLocked forgets shared and cancels it; the caller waits on
+// shared.stopped after unlocking.
+func (c *informerCache) stopLocked(gvr schema.GroupVersionResource, shared *sharedInformer) {
+	delete(c.informers, gvr)
+	shared.cancel()
+}
+
+func (c *informerCache) Release(reg *Registration) error {
+	if reg == nil || reg.owner != c {
+		return errors.New("release a registration this cache did not acquire")
+	}
+	c.mu.Lock()
+	if reg.released {
+		c.mu.Unlock()
+		return nil
+	}
+	reg.released = true
+	shared := reg.shared
+	delete(shared.watches, reg)
+	err := shared.informer.RemoveEventHandler(reg.handler)
+	last := len(shared.watches) == 0
+	if last {
+		c.stopLocked(reg.gvr, shared)
+	}
+	c.mu.Unlock()
+
+	if last {
+		<-shared.stopped
+	}
+	if err != nil {
+		return fmt.Errorf("remove the event handler from the %s informer: %w", reg.gvr, err)
+	}
+	return nil
+}
+
+func (c *informerCache) ActiveInformers() []schema.GroupVersionResource {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	gvrs := make([]schema.GroupVersionResource, 0, len(c.informers))
+	for gvr := range c.informers {
+		gvrs = append(gvrs, gvr)
+	}
+	slices.SortFunc(gvrs, func(a, b schema.GroupVersionResource) int {
+		return strings.Compare(a.String(), b.String())
+	})
+	return gvrs
+}

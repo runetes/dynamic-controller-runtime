@@ -14,6 +14,9 @@ and stop at runtime (kro-style reference-counted metadata informers).
   `predicate`, `event`, `source`, `controller`, `builder`, `manager`, `cache`), so
   migrating is an import-path change. Every difference goes in `docs/migration.md`.
 - Informers are metadata-only, one per GVR, reference-counted; the library ships no client.
+  `pkg/cache`: `Acquire` adds a handler (starting the GVR's informer), `Release`
+  removes it and stops the informer with its last watch; `ActiveInformers` lists
+  the running ones, for tests that check nothing leaks.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.
 - Go 1.27, k8s.io v0.37.
