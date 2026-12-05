@@ -20,6 +20,8 @@ file names its upstream file and version in a header comment.
   pkg/leaderelection/leader_election.go.
   pkg/builder: from pkg/builder/controller.go, pkg/builder/options.go and
   pkg/client/apiutil/apimachinery.go.
+  examples/builtins: a port of examples/builtins/main.go and controller.go,
+  whose unmodified copies are in examples/builtins/testdata/upstream.
 
 - kro v0.10.0, https://github.com/kubernetes-sigs/kro
   Copyright The Kubernetes Authors.

@@ -3,8 +3,9 @@
 Reference: `sigs.k8s.io/controller-runtime` v0.25.3. Migrating is mostly an
 import-path change, from `sigs.k8s.io/controller-runtime/pkg/<name>` to
 `github.com/runetes/dynamic-controller-runtime/pkg/<name>`. This page lists every
-other difference and why. A later iteration adds the ported example that keeps
-this page honest.
+other difference and why. [The ported example](#ported-example-examplesbuiltins)
+shows them on controller-runtime's ReplicaSet example, line by line, and a test
+keeps that list equal to the port's actual diff.
 
 ## builder
 
@@ -22,7 +23,7 @@ this page honest.
 - Every watch is metadata-only, so `OnlyMetadata` changes nothing and
   `WatchesMetadata` is `Watches`. Handlers and predicates see
   `*metav1.PartialObjectMetadata`.
-- `Owns` enqueues the `For` object's owner through
+- `Owns` enqueues the owner of the `For` kind of each owned object through
   `handler.EnqueueRequestForOwnerGVK` (`OnlyControllerOwner` unless
   `MatchEveryOwner`), so it needs no Go type for either kind.
 - `Build` creates the controller, adds every watch, then adds it to the manager;
@@ -211,3 +212,134 @@ than reading objects.
 - Errors are logged through klog's global logger (`klog.Background()`), names
   `eventhandler/<handler>` and `predicate/eventFilters`, instead of
   controller-runtime's `log.Log`. Install a logr sink with `klog.SetLogger`.
+
+## Ported example: examples/builtins
+
+`examples/builtins` is controller-runtime v0.25.3's `examples/builtins` ReplicaSet
+example (`main.go`, `controller.go`) ported to this library; the unmodified
+originals are in `examples/builtins/testdata/upstream`. It labels every ReplicaSet
+`hello=world` and watches the Pods a ReplicaSet controls. Its envtest test runs
+`main` against an API server and waits for the label. The webhook files of the
+upstream example are not ported, as there is no webhook server.
+
+Besides its imports, the port changes exactly the lines below (indentation and
+blank lines aside). `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays`, run by
+`make test` in CI, fails when a fence below misses a changed line or lists one the
+port no longer changes, and prints the fence it expects.
+
+The library has no `ctrl` root package, `config`, `log`, `log/zap` or `signals`
+package: client-go's kubeconfig loader, klog and `signal.NotifyContext` take
+their place, so the lines that call them change. `pkg/builder` is imported
+directly, and `controller.go` imports klog under the name `log`, so its
+`log.FromContext(ctx)` line stays as upstream wrote it.
+
+### main.go
+
+Logging: klog logs to stderr without a sink, and its `Background()` logger
+replaces `ctrl.Log`. Install a sink with `klog.SetLogger` to keep zap.
+
+```diff main.go
+-ctrl.SetLogger(zap.New())
+-entryLog := ctrl.Log.WithName("entrypoint")
++entryLog := klog.Background().WithName("entrypoint")
+```
+
+The rest config: `config.GetConfigOrDie()` becomes client-go's deferred loader,
+which reads `$KUBECONFIG` or `~/.kube/config` and falls back to the in-cluster
+config when neither exists. Upstream also reads a `--kubeconfig` flag,
+prefers the in-cluster config to `~/.kube/config` when `$KUBECONFIG` is unset,
+and turns client-go's client-side rate limit off (`QPS = -1`). A loading error is
+handled like the manager's instead of panicking.
+
+```diff main.go
+-mgr, err := manager.New(config.GetConfigOrDie(), manager.Options{})
++config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
++if err != nil {
++entryLog.Error(err, "unable to load the kubeconfig")
++os.Exit(1)
++}
++mgr, err := manager.New(config, manager.Options{})
+```
+
+The builder: `ctrl.NewControllerManagedBy` is `builder.ControllerManagedBy`,
+which is what the `ctrl` alias points to upstream.
+
+```diff main.go
+-err = ctrl.
+-NewControllerManagedBy(mgr).
++err = builder.
++ControllerManagedBy(mgr).
+```
+
+The sources: events carry `*metav1.PartialObjectMetadata`, so a Kind source
+cannot be typed on `*appsv1.ReplicaSet` or `*corev1.Pod`, and `source.Kind`
+reads the kind from the object's `TypeMeta`, which `&appsv1.ReplicaSet{}` leaves
+empty. `source.KindGVK` names the kind instead, and the untyped
+`handler.EnqueueRequestForObject` and `handler.EnqueueRequestForOwner` take the
+place of the `Typed...[*appsv1.ReplicaSet]` and `[*corev1.Pod]` handlers. The owner
+handler keeps its arguments: the manager's default scheme (client-go's) resolves
+`&appsv1.ReplicaSet{}`.
+
+```diff main.go
+-WatchesRawSource(source.Kind(mgr.GetCache(), &appsv1.ReplicaSet{},
+-&handler.TypedEnqueueRequestForObject[*appsv1.ReplicaSet]{})).
+-WatchesRawSource(source.Kind(mgr.GetCache(), &corev1.Pod{},
+-handler.TypedEnqueueRequestForOwner[*corev1.Pod](mgr.GetScheme(), mgr.GetRESTMapper(), &appsv1.ReplicaSet{}, handler.OnlyControllerOwner()))).
++WatchesRawSource(source.KindGVK(mgr.GetCache(), appsv1.SchemeGroupVersion.WithKind("ReplicaSet"),
++&handler.EnqueueRequestForObject{})).
++WatchesRawSource(source.KindGVK(mgr.GetCache(), corev1.SchemeGroupVersion.WithKind("Pod"),
++handler.EnqueueRequestForOwner(mgr.GetScheme(), mgr.GetRESTMapper(), &appsv1.ReplicaSet{}, handler.OnlyControllerOwner()))).
+```
+
+The client: the manager has no `GetClient`, so the reconciler gets a client-go
+typed clientset built from the manager's config. It reads from the API server,
+not from a cache (see `controller.go` below).
+
+```diff main.go
+-Complete(&reconcileReplicaSet{client: mgr.GetClient()})
++Complete(&reconcileReplicaSet{client: kubernetes.NewForConfigOrDie(mgr.GetConfig())})
+```
+
+The webhooks: the library has no webhook server, so the Pod webhooks are gone
+with the files that defined `podAnnotator` and `podValidator`. Run them on a
+controller-runtime manager if you need them.
+
+```diff main.go
+-if err := ctrl.NewWebhookManagedBy(mgr, &corev1.Pod{}).
+-WithDefaulter(&podAnnotator{}).
+-WithValidator(&podValidator{}).
+-Complete(); err != nil {
+-entryLog.Error(err, "unable to create webhook", "webhook", "Pod")
+-os.Exit(1)
+-}
+```
+
+The signal handler: `signal.NotifyContext` ends the manager's context on SIGINT
+or SIGTERM. Upstream's `signals.SetupSignalHandler` also exits on a second
+signal; here a second signal is ignored until `Start` returns.
+
+```diff main.go
+-if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
++ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++defer stop()
++if err := mgr.Start(ctx); err != nil {
+```
+
+### controller.go
+
+The client: `client.Client` becomes client-go's `kubernetes.Interface`, so `Get`
+and `Update` go through the typed ReplicaSets client and return the object
+rather than filling one in. The read hits the API server: the library's cache
+holds metadata only and has no reader.
+
+```diff controller.go
+-client client.Client
++client kubernetes.Interface
+-// Fetch the ReplicaSet from the cache
+-rs := &appsv1.ReplicaSet{}
+-err := r.client.Get(ctx, request.NamespacedName, rs)
++// Fetch the ReplicaSet from the APIServer
++rs, err := r.client.AppsV1().ReplicaSets(request.Namespace).Get(ctx, request.Name, metav1.GetOptions{})
+-err = r.client.Update(ctx, rs)
++_, err = r.client.AppsV1().ReplicaSets(rs.Namespace).Update(ctx, rs, metav1.UpdateOptions{})
+```

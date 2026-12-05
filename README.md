@@ -19,6 +19,10 @@ restarts each one by name (`StartController`, `StopController`,
 `ControllerManagedBy(mgr).For(...).Owns(...).Complete(r)`, `For` and `Owns`
 taking an object or a `schema.GroupVersionKind`. Every difference from controller-runtime is listed in `docs/migration.md`.
 
+`examples/builtins` is controller-runtime's ReplicaSet example ported to this
+library; `docs/migration.md` lists each line the port changes beyond its imports,
+and a test fails when that list and the port disagree.
+
 ## Development
 
 ```sh

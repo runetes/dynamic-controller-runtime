@@ -258,6 +258,8 @@ func TestAStopControllerAfterShutdownBeganLeavesTheErrorToStart(t *testing.T) {
 	m := newManager(t, manager.Options{})
 	releaseFailed := errors.New("release failed")
 	started, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	stopWaits := make(chan struct{})
+	manager.OnStopControllerWaits(t, func(string) { close(stopWaits) })
 	require.NoError(t, m.Add(&funcRunnable{name: "failing", leader: true, fn: func(ctx context.Context) error {
 		close(started)
 		<-ctx.Done()
@@ -272,7 +274,7 @@ func TestAStopControllerAfterShutdownBeganLeavesTheErrorToStart(t *testing.T) {
 	<-cancelled
 	controllerErr := make(chan error, 1)
 	go func() { controllerErr <- m.StopController("failing") }()
-	time.Sleep(50 * time.Millisecond) // let StopController find the run shutdown already ends
+	<-stopWaits // StopController waits for the run shutdown already ends
 
 	close(release)
 

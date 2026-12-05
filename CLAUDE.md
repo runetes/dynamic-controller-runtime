@@ -13,6 +13,11 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - Package names and signatures mirror controller-runtime (`reconcile`, `handler`,
   `predicate`, `event`, `source`, `controller`, `builder`, `manager`, `cache`), so
   migrating is an import-path change. Every difference goes in `docs/migration.md`.
+  `examples/builtins` ports controller-runtime v0.25.3's ReplicaSet example (originals
+  in its `testdata/upstream`); `docs/migration.md` lists each non-import line the port
+  changes in `diff main.go`/`diff controller.go` fences, and
+  `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays` (`internal/portdiff`) fails when
+  they disagree. A library change that changes the port updates those fences.
 - Informers are metadata-only, one per GVR, reference-counted; the library ships no client.
   `pkg/cache`: `Acquire` adds a handler (starting the GVR's informer), `Release`
   removes it and stops the informer with its last watch; `ActiveInformers` lists

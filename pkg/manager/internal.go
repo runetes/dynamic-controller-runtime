@@ -40,6 +40,11 @@ import (
 	"github.com/runetes/dynamic-controller-runtime/pkg/cache"
 )
 
+// testHookStopControllerWaits, when set by a test, is called once
+// StopController or RemoveController has chosen the run to wait for, before
+// waiting.
+var testHookStopControllerWaits func(name string)
+
 type controllerManager struct {
 	config     *rest.Config
 	httpClient *http.Client
@@ -259,6 +264,9 @@ func (cm *controllerManager) stopController(name string, remove bool) error {
 
 	if r == nil {
 		return nil
+	}
+	if testHookStopControllerWaits != nil {
+		testHookStopControllerWaits(name)
 	}
 	err := r.wait(name)
 	if byShutdown {

@@ -1,0 +1,69 @@
+package portdiff_test
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+
+	"github.com/runetes/dynamic-controller-runtime/internal/portdiff"
+)
+
+func changes(lines ...string) []portdiff.Change {
+	out := make([]portdiff.Change, 0, len(lines))
+	for _, l := range lines {
+		out = append(out, portdiff.Change{Op: l[0], Line: l[1:]})
+	}
+	return out
+}
+
+func TestDiffIgnoresImportDeclarations(t *testing.T) {
+	upstream := "package main\n\nimport (\n\t\"sigs.k8s.io/controller-runtime/pkg/log\"\n)\n\nimport \"os\"\n\nfunc main() { log.Info() }\n"
+	port := "package main\n\nimport (\n\tlog \"k8s.io/klog/v2\"\n\t\"fmt\"\n)\n\nfunc main() { log.Info() }\n"
+
+	assert.Empty(t, portdiff.Diff(upstream, port))
+}
+
+func TestDiffIgnoresBlankLinesAndIndentation(t *testing.T) {
+	assert.Empty(t, portdiff.Diff("a\n\n\tb\n", "a\n    b\n\n\n"))
+}
+
+func TestDiffListsRemovedThenAddedLinesTrimmed(t *testing.T) {
+	upstream := "keep\n\told one\nkeep too\ngone\n"
+	port := "keep\n\tnew one\nkeep too\nadded\n"
+
+	assert.Equal(t, changes("-old one", "+new one", "-gone", "+added"), portdiff.Diff(upstream, port))
+}
+
+func TestListedReadsTheDiffFencesOfEachFile(t *testing.T) {
+	guide := "# Guide\n\n- a list item, not a change\n\n" +
+		"```diff main.go\n-\told\n+\tnew\n context\n```\n\n" +
+		"```go\n-not a diff\n```\n\n" +
+		"```diff controller.go\n+added\n```\n\n" +
+		"```diff main.go\n-second block\n```\n"
+
+	assert.Equal(t, map[string][]portdiff.Change{
+		"main.go":       changes("-old", "+new", "-second block"),
+		"controller.go": changes("+added"),
+	}, portdiff.Listed(guide))
+}
+
+func TestCompareReportsUnlistedAndStaleChanges(t *testing.T) {
+	actual := changes("-old", "+new", "+unlisted")
+	listed := changes("+new", "-old", "-stale")
+
+	unlisted, stale := portdiff.Compare(actual, listed)
+
+	assert.Equal(t, changes("+unlisted"), unlisted)
+	assert.Equal(t, changes("-stale"), stale)
+}
+
+func TestCompareCountsALineChangedTwice(t *testing.T) {
+	unlisted, stale := portdiff.Compare(changes("+}", "+}"), changes("+}"))
+
+	assert.Equal(t, changes("+}"), unlisted)
+	assert.Empty(t, stale)
+}
+
+func TestFormatPrintsTheFenceToPasteIntoTheGuide(t *testing.T) {
+	assert.Equal(t, "```diff main.go\n-old\n+new\n```\n", portdiff.Format("main.go", changes("-old", "+new")))
+}
