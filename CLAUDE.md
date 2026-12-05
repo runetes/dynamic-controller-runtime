@@ -49,6 +49,9 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - `make check-deps`: the controller-runtime guard above.
 - `internal/testenv.Start(t)` runs etcd and kube-apiserver for one test and
   returns a `*rest.Config` with admin rights.
+- `docs/testing.md` maps runtime controller create/update/delete, per-GVK informer
+  start/stop and concurrency to the tests asserting them; a test that closes a gap
+  updates its row.
 - Flaky tests: `go test -race -count=N -cpu 1,2,4 -shuffle=on -timeout 5m -run <name> ./<pkg>`,
   never a CPU-burning loop.
 - CI: `.github/workflows/ci.yml`, on `push` to `main` and on `pull_request`.

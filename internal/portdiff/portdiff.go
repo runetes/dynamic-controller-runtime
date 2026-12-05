@@ -2,8 +2,9 @@
 // with the changes a migration guide lists, so that the guide cannot drift
 // from the port.
 //
-// The file header (the comments before the package clause, where a port
-// names its upstream file and adds its copyright line), import declarations,
+// The file header (the leading copyright comments and the comment where a
+// port names its upstream file, "Ported from ..." or "Adapted from ..."; a
+// package doc comment or a //go:build line is code), import declarations,
 // blank lines and indentation are not changes: migrating is expected to
 // change import paths, and gofmt owns the layout. Every other
 // line the port removes or adds must appear in a fenced block of the guide
@@ -71,16 +72,13 @@ func Diff(upstream, port string) []Change {
 // code returns src's lines after its header and outside import declarations,
 // trimmed, without the blank ones.
 func code(src string) []string {
+	all := strings.Split(src, "\n")
+	for i := range all {
+		all[i] = strings.TrimSpace(all[i])
+	}
 	var lines []string
-	inHeader, inHeaderBlock, inImports := true, false, false
-	for _, line := range strings.Split(src, "\n") {
-		line = strings.TrimSpace(line)
-		if inHeader {
-			inHeader, inHeaderBlock = header(line, inHeaderBlock)
-			if inHeader {
-				continue
-			}
-		}
+	inImports := false
+	for _, line := range all[headerEnd(all):] {
 		switch {
 		case inImports:
 			inImports = line != ")"
@@ -94,19 +92,74 @@ func code(src string) []string {
 	return lines
 }
 
-// header reports whether the trimmed line belongs to the file header (blank
-// lines and comments before the first other line, normally the package
-// clause), and whether a block comment is still open after it.
-func header(line string, inBlock bool) (inHeader, stillInBlock bool) {
-	switch {
-	case inBlock:
-		return true, !strings.Contains(line, "*/")
-	case strings.HasPrefix(line, "/*"):
-		return true, !strings.Contains(line[2:], "*/")
-	case line == "", strings.HasPrefix(line, "//"):
-		return true, false
+// headerEnd returns the index of the first trimmed line after the file
+// header, decided line by line: blank lines; a block comment whose text starts
+// with "Copyright" (a license block, skipped whole); a // line starting
+// "Copyright"; and an attribution, a // sentence starting "Ported from" or
+// "Adapted from", up to the // line ending in a period. The first other line,
+// such as a package doc comment or a //go:build line, ends the header and is
+// code.
+func headerEnd(lines []string) int {
+	i := 0
+	for i < len(lines) {
+		line := lines[i]
+		switch {
+		case line == "":
+			i++
+		case strings.HasPrefix(line, "/*") && strings.HasPrefix(blockText(lines, i), "Copyright"):
+			i = blockEnd(lines, i)
+		case strings.HasPrefix(line, "//") && strings.HasPrefix(lineText(line), "Copyright"):
+			i++
+		case strings.HasPrefix(line, "//") && isAttribution(lineText(line)):
+			i = sentenceEnd(lines, i)
+		default:
+			return i
+		}
 	}
-	return false, false
+	return i
+}
+
+// lineText returns the text of a // comment line.
+func lineText(line string) string { return strings.TrimSpace(strings.TrimPrefix(line, "//")) }
+
+func isAttribution(text string) bool {
+	return strings.HasPrefix(text, "Ported from") || strings.HasPrefix(text, "Adapted from")
+}
+
+// blockText returns the first text of the block comment opening at lines[i]:
+// after "/*" on that line, or else on the next line.
+func blockText(lines []string, i int) string {
+	if text := strings.TrimSpace(lines[i][2:]); text != "" || i+1 == len(lines) {
+		return text
+	}
+	return lines[i+1]
+}
+
+// blockEnd returns the index after the line closing the block comment that
+// opens at lines[i].
+func blockEnd(lines []string, i int) int {
+	if strings.Contains(lines[i][2:], "*/") {
+		return i + 1
+	}
+	for j := i + 1; j < len(lines); j++ {
+		if strings.Contains(lines[j], "*/") {
+			return j + 1
+		}
+	}
+	return len(lines)
+}
+
+// sentenceEnd returns the index after the // line, from lines[i] on, that
+// ends in a period, or after the last // line of the run when none does.
+func sentenceEnd(lines []string, i int) int {
+	j := i
+	for j < len(lines) && strings.HasPrefix(lines[j], "//") {
+		if strings.HasSuffix(lines[j], ".") {
+			return j + 1
+		}
+		j++
+	}
+	return j
 }
 
 // Listed returns, per file name, the changes listed in guide's "diff <file>"

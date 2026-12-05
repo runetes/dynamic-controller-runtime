@@ -23,11 +23,67 @@ func TestDiffIgnoresImportDeclarations(t *testing.T) {
 	assert.Empty(t, portdiff.Diff(upstream, port))
 }
 
-func TestDiffIgnoresTheCommentsBeforeThePackageClause(t *testing.T) {
+func TestDiffIgnoresTheCopyrightAndAttributionHeader(t *testing.T) {
 	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n\n// kept\nfunc main() {}\n"
 	port := "/*\nCopyright 2018 The Kubernetes Authors.\nCopyright 2026 The runetes authors.\n*/\n\n// Ported from upstream.\n\npackage main\n\n// changed\nfunc main() {}\n"
 
 	assert.Equal(t, changes("-// kept", "+// changed"), portdiff.Diff(upstream, port))
+}
+
+func TestDiffIgnoresALineCommentCopyrightAndAnAdaptedFromAttribution(t *testing.T) {
+	upstream := "// Copyright 2018 The Kubernetes Authors.\n\npackage main\n"
+	port := "// Copyright 2018 The Kubernetes Authors.\n// Copyright 2026 The runetes authors.\n\n// Adapted from upstream main.go\n// and controller.go.\n\npackage main\n"
+
+	assert.Empty(t, portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAChangedPackageDocComment(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Package main runs\n// the example.\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Ported from upstream.\n\n// Package main runs\n// the port.\npackage main\n"
+
+	assert.Equal(t, changes("-// the example.", "+// the port."), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAPackageDocDirectlyAfterACopyrightLine(t *testing.T) {
+	upstream := "// Copyright 2018 The Kubernetes Authors.\n// Package main runs\n// the example.\npackage main\n"
+	port := "// Copyright 2018 The Kubernetes Authors.\n// Package main runs\n// the port.\npackage main\n"
+
+	assert.Equal(t, changes("-// the example.", "+// the port."), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAPackageDocDirectlyAfterTheAttribution(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Package main runs the example.\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Ported from upstream\n// main.go.\n// Package main runs the port.\npackage main\n"
+
+	assert.Equal(t, changes("-// Package main runs the example.", "+// Package main runs the port."), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAPackageDocThatMentionsCopyright(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Package main prints a\n// Copyright notice.\npackage main\n"
+
+	assert.Equal(t, changes("+// Package main prints a", "+// Copyright notice."), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsABlockPackageDocThatMentionsCopyright(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n/*\nPackage main prints the\nCopyright notice.\n*/\npackage main\n"
+
+	assert.Equal(t, changes("+/*", "+Package main prints the", "+Copyright notice.", "+*/"), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAnAddedBuildConstraint(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n//go:build unix\n\npackage main\n"
+
+	assert.Equal(t, changes("+//go:build unix"), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsABlockCommentThatIsNoCopyright(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n/*\nPackage main runs the port.\n*/\npackage main\n"
+
+	assert.Equal(t, changes("+/*", "+Package main runs the port.", "+*/"), portdiff.Diff(upstream, port))
 }
 
 func TestDiffIgnoresBlankLinesAndIndentation(t *testing.T) {
