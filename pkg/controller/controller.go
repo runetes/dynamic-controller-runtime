@@ -41,6 +41,10 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
+	ctrlmetrics "github.com/runetes/dynamic-controller-runtime/pkg/internal/controller/metrics"
+	// Sets client-go's workqueue metrics provider, as upstream's controller
+	// package does through its priority queue.
+	_ "github.com/runetes/dynamic-controller-runtime/pkg/internal/metrics"
 	"github.com/runetes/dynamic-controller-runtime/pkg/manager"
 	"github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
 	"github.com/runetes/dynamic-controller-runtime/pkg/source"
@@ -287,6 +291,7 @@ type watch[request comparable] struct {
 func (c *typedController[request]) Reconcile(ctx context.Context, req request) (_ reconcile.Result, err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			ctrlmetrics.ReconcilePanics.WithLabelValues(c.name).Inc()
 			if c.recoverPanic == nil || *c.recoverPanic {
 				err = fmt.Errorf("panic: %v [recovered]", r)
 				return
@@ -296,12 +301,22 @@ func (c *typedController[request]) Reconcile(ctx context.Context, req request) (
 		}
 	}()
 
+	var timeoutCause error
 	if c.reconciliationTimeout > 0 {
+		timeoutCause = errReconciliationTimeout
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeoutCause(ctx, c.reconciliationTimeout, errReconciliationTimeout)
+		ctx, cancel = context.WithTimeoutCause(ctx, c.reconciliationTimeout, timeoutCause)
 		defer cancel()
 	}
-	return c.do.Reconcile(ctx, req)
+
+	res, err := c.do.Reconcile(ctx, req)
+
+	// Counted only when this wrapper's deadline ended the context, not its
+	// parent's cancellation.
+	if timeoutCause != nil && ctx.Err() == context.DeadlineExceeded && errors.Is(context.Cause(ctx), timeoutCause) {
+		ctrlmetrics.ReconcileTimeouts.WithLabelValues(c.name).Inc()
+	}
+	return res, err
 }
 
 // Watch implements controller.Controller.
@@ -385,6 +400,7 @@ func (c *typedController[request]) Start(ctx context.Context) error {
 	c.ctx = ctx
 	queue := c.newQueue(c.name, c.rateLimiter)
 	c.queue = queue
+	c.initMetrics()
 	c.gen++
 	gen := c.gen
 	pending := make(map[*watch[request]]context.Context, len(c.watches))
@@ -530,11 +546,43 @@ func (c *typedController[request]) processNextWorkItem(ctx context.Context, queu
 		return false
 	}
 	defer queue.Done(req)
+
+	ctrlmetrics.ActiveWorkers.WithLabelValues(c.name).Add(1)
+	defer ctrlmetrics.ActiveWorkers.WithLabelValues(c.name).Add(-1)
+
 	c.reconcileHandler(ctx, queue, req)
 	return true
 }
 
+// Values of controller_runtime_reconcile_total's result label.
+const (
+	labelError        = "error"
+	labelRequeueAfter = "requeue_after"
+	labelRequeue      = "requeue"
+	labelSuccess      = "success"
+)
+
+// initMetrics creates every series of the controller, so that they read 0
+// rather than being absent before the first reconcile. A restart keeps the
+// counts and resets the gauges.
+func (c *typedController[request]) initMetrics() {
+	for _, result := range []string{labelError, labelRequeueAfter, labelRequeue, labelSuccess} {
+		ctrlmetrics.ReconcileTotal.WithLabelValues(c.name, result).Add(0)
+	}
+	ctrlmetrics.ReconcileErrors.WithLabelValues(c.name).Add(0)
+	ctrlmetrics.TerminalReconcileErrors.WithLabelValues(c.name).Add(0)
+	ctrlmetrics.ReconcilePanics.WithLabelValues(c.name).Add(0)
+	ctrlmetrics.ReconcileTimeouts.WithLabelValues(c.name).Add(0)
+	ctrlmetrics.WorkerCount.WithLabelValues(c.name).Set(float64(c.maxConcurrentReconciles))
+	ctrlmetrics.ActiveWorkers.WithLabelValues(c.name).Set(0)
+}
+
 func (c *typedController[request]) reconcileHandler(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request], req request) {
+	reconcileStartTS := time.Now()
+	defer func() {
+		ctrlmetrics.ReconcileTime.WithLabelValues(c.name).Observe(time.Since(reconcileStartTS).Seconds())
+	}()
+
 	log := c.logConstructor(&req)
 	reconcileID := uuid.NewUUID()
 	log = log.WithValues("reconcileID", reconcileID)
@@ -545,9 +593,13 @@ func (c *typedController[request]) reconcileHandler(ctx context.Context, queue w
 	result, err := c.Reconcile(ctx, req)
 	switch {
 	case err != nil:
-		if !errors.Is(err, reconcile.TerminalError(nil)) {
+		if errors.Is(err, reconcile.TerminalError(nil)) {
+			ctrlmetrics.TerminalReconcileErrors.WithLabelValues(c.name).Inc()
+		} else {
 			queue.AddRateLimited(req)
 		}
+		ctrlmetrics.ReconcileErrors.WithLabelValues(c.name).Inc()
+		ctrlmetrics.ReconcileTotal.WithLabelValues(c.name, labelError).Inc()
 		if result.RequeueAfter > 0 || result.Requeue {
 			log.Info("Warning: Reconciler returned both a result with either RequeueAfter or Requeue set and a non-nil error. RequeueAfter and Requeue will always be ignored if the error is non-nil.")
 		}
@@ -556,12 +608,15 @@ func (c *typedController[request]) reconcileHandler(ctx context.Context, queue w
 		log.V(5).Info(fmt.Sprintf("Reconcile done, requeueing after %s", result.RequeueAfter))
 		queue.Forget(req)
 		queue.AddAfter(req, result.RequeueAfter)
+		ctrlmetrics.ReconcileTotal.WithLabelValues(c.name, labelRequeueAfter).Inc()
 	case result.Requeue:
 		log.V(5).Info("Reconcile done, requeueing")
 		queue.AddRateLimited(req)
+		ctrlmetrics.ReconcileTotal.WithLabelValues(c.name, labelRequeue).Inc()
 	default:
 		log.V(5).Info("Reconcile successful")
 		queue.Forget(req)
+		ctrlmetrics.ReconcileTotal.WithLabelValues(c.name, labelSuccess).Inc()
 	}
 }
 

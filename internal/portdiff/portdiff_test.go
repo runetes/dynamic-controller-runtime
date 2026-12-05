@@ -23,6 +23,13 @@ func TestDiffIgnoresImportDeclarations(t *testing.T) {
 	assert.Empty(t, portdiff.Diff(upstream, port))
 }
 
+func TestDiffIgnoresTheCommentsBeforeThePackageClause(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n\n// kept\nfunc main() {}\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\nCopyright 2026 The runetes authors.\n*/\n\n// Ported from upstream.\n\npackage main\n\n// changed\nfunc main() {}\n"
+
+	assert.Equal(t, changes("-// kept", "+// changed"), portdiff.Diff(upstream, port))
+}
+
 func TestDiffIgnoresBlankLinesAndIndentation(t *testing.T) {
 	assert.Empty(t, portdiff.Diff("a\n\n\tb\n", "a\n    b\n\n\n"))
 }

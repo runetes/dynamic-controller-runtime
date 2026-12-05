@@ -1,3 +1,7 @@
+// syscall.Kill and SIGINT delivery to the own process need a unix system.
+
+//go:build unix
+
 package main
 
 import (
@@ -36,6 +40,10 @@ func writeKubeconfig(t *testing.T, cfg *rest.Config) {
 	t.Setenv(clientcmd.RecommendedConfigPathEnvVar, path)
 }
 
+// interruptInterval is how often runMain's cleanup sends SIGINT until main
+// returns.
+const interruptInterval = 100 * time.Millisecond
+
 // runMain runs main until the test ends, then stops it with the SIGINT it
 // waits for, before the API server stops. A failure inside main exits the
 // test binary, as it exits the command.
@@ -52,11 +60,21 @@ func runMain(t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		defer signal.Stop(interrupted)
-		require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
-		select {
-		case <-returned:
-		case <-time.After(waitTimeout):
-			t.Error("main did not return after SIGINT")
+		// main may not listen yet when the test ends early, and would miss a
+		// single SIGINT: send one until main returns.
+		ticker := time.NewTicker(interruptInterval)
+		defer ticker.Stop()
+		deadline := time.After(waitTimeout)
+		for {
+			require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
+			select {
+			case <-returned:
+				return
+			case <-deadline:
+				t.Error("main did not return after SIGINT")
+				return
+			case <-ticker.C:
+			}
 		}
 	})
 }

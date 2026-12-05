@@ -14,7 +14,7 @@ and stop at runtime (kro-style reference-counted metadata informers).
   `predicate`, `event`, `source`, `controller`, `builder`, `manager`, `cache`), so
   migrating is an import-path change. Every difference goes in `docs/migration.md`.
   `examples/builtins` ports controller-runtime v0.25.3's ReplicaSet example (originals
-  in its `testdata/upstream`); `docs/migration.md` lists each non-import line the port
+  in its `testdata/upstream`); `docs/migration.md` lists each non-import, non-header line the port
   changes in `diff main.go`/`diff controller.go` fences, and
   `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays` (`internal/portdiff`) fails when
   they disagree. A library change that changes the port updates those fences.
@@ -33,7 +33,9 @@ and stop at runtime (kro-style reference-counted metadata informers).
   within `GracefulShutdownTimeout`. `pkg/builder`: `For`/`Owns`/`Watches` take a
   `client.Object` or a `schema.GroupVersionKind` and watch through `source.TypedKind`
   on metadata objects; `Build` adds the controller to the manager last, so a
-  failed `Build` leaves the name free. Never call `Unwatch`/`Stop`/`Release` from an event handler
+  failed `Build` leaves the name free. `pkg/metrics.Registry` holds
+  controller-runtime's `controller_runtime_*` and `workqueue_*` series, registered
+  once per process (restarts reuse them); there is no metrics server. Never call `Unwatch`/`Stop`/`Release` from an event handler
   of the informer it may stop: stopping waits for that handler.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.

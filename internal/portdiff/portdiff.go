@@ -2,8 +2,10 @@
 // with the changes a migration guide lists, so that the guide cannot drift
 // from the port.
 //
-// Import declarations, blank lines and indentation are not changes: migrating
-// is expected to change import paths, and gofmt owns the layout. Every other
+// The file header (the comments before the package clause, where a port
+// names its upstream file and adds its copyright line), import declarations,
+// blank lines and indentation are not changes: migrating is expected to
+// change import paths, and gofmt owns the layout. Every other
 // line the port removes or adds must appear in a fenced block of the guide
 // whose info string is "diff <file name>", as "-<line>" or "+<line>".
 package portdiff
@@ -66,13 +68,19 @@ func Diff(upstream, port string) []Change {
 	return out
 }
 
-// code returns src's lines outside import declarations, trimmed, without the
-// blank ones.
+// code returns src's lines after its header and outside import declarations,
+// trimmed, without the blank ones.
 func code(src string) []string {
 	var lines []string
-	inImports := false
+	inHeader, inHeaderBlock, inImports := true, false, false
 	for _, line := range strings.Split(src, "\n") {
 		line = strings.TrimSpace(line)
+		if inHeader {
+			inHeader, inHeaderBlock = header(line, inHeaderBlock)
+			if inHeader {
+				continue
+			}
+		}
 		switch {
 		case inImports:
 			inImports = line != ")"
@@ -84,6 +92,21 @@ func code(src string) []string {
 		}
 	}
 	return lines
+}
+
+// header reports whether the trimmed line belongs to the file header (blank
+// lines and comments before the first other line, normally the package
+// clause), and whether a block comment is still open after it.
+func header(line string, inBlock bool) (inHeader, stillInBlock bool) {
+	switch {
+	case inBlock:
+		return true, !strings.Contains(line, "*/")
+	case strings.HasPrefix(line, "/*"):
+		return true, !strings.Contains(line[2:], "*/")
+	case line == "", strings.HasPrefix(line, "//"):
+		return true, false
+	}
+	return false, false
 }
 
 // Listed returns, per file name, the changes listed in guide's "diff <file>"

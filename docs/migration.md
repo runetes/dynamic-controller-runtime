@@ -120,8 +120,48 @@ keeps that list equal to the port's actual diff.
   default) or `EnableWarmup`. `Logger` and `LogConstructor` use `klog.Logger`,
   which is `logr.Logger`, so values pass unchanged. A recovered panic does not
   call `utilruntime.PanicHandlers`.
-- No Prometheus metrics yet: the `controller_runtime_reconcile_*` and
-  `workqueue_*` series are not exported. `GetLogger` returns the klog logger.
+- Controllers export upstream's reconcile and workqueue series to
+  `metrics.Registry` (see [metrics](#metrics)). `GetLogger` returns the klog
+  logger.
+
+## metrics
+
+- `metrics.Registry` (a `RegistererGatherer`) and the `workqueue` key constants
+  keep upstream's names. Every controller updates upstream's series with
+  upstream's names, labels and buckets: `controller_runtime_reconcile_total`
+  (`controller`, `result`), `controller_runtime_reconcile_errors_total`,
+  `controller_runtime_terminal_reconcile_errors_total`,
+  `controller_runtime_reconcile_panics_total`,
+  `controller_runtime_reconcile_timeouts_total`,
+  `controller_runtime_reconcile_time_seconds`,
+  `controller_runtime_max_concurrent_reconciles` and
+  `controller_runtime_active_workers` (`controller`), and the client-go
+  workqueue series `workqueue_depth` (`name`, `controller`, `priority`),
+  `workqueue_adds_total`, `workqueue_queue_duration_seconds`,
+  `workqueue_work_duration_seconds`, `workqueue_unfinished_work_seconds`,
+  `workqueue_longest_running_processor_seconds` and `workqueue_retries_total`
+  (`name`, `controller`).
+- There is no metrics server (`metricsserver`, `Options.Metrics`,
+  `AddMetricsServerExtraHandler`): serve the registry yourself, with
+  `promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{})`, or next to a
+  controller-runtime manager's registry with
+  `prometheus.Gatherers{crmetrics.Registry, metrics.Registry}`.
+- The registry holds no process or Go runtime collectors (upstream registers
+  both), so it merges with another registry that has them without duplicate
+  series. Register `collectors.NewGoCollector()` and
+  `collectors.NewProcessCollector(...)` on it when you serve it alone. The
+  client-go and leader election adapters (`rest_client_*`,
+  `leader_election_master_status`) are absent.
+- The series are registered once per process, so a controller restarted or
+  created again under a name already used keeps counting into the same series.
+  Names are unique per manager only: two managers running a controller of the
+  same name share its series.
+- `workqueue_depth`'s `priority` label is always empty: there is no priority
+  queue.
+- client-go keeps the first workqueue metrics provider a process sets. A
+  program that also imports controller-runtime gets every workqueue's series in
+  whichever registry initialises first; the `controller_runtime_*` series of
+  each library stay in its own registry.
 
 ## source
 
@@ -222,7 +262,8 @@ originals are in `examples/builtins/testdata/upstream`. It labels every ReplicaS
 `main` against an API server and waits for the label. The webhook files of the
 upstream example are not ported, as there is no webhook server.
 
-Besides its imports, the port changes exactly the lines below (indentation and
+Besides its imports and its file header (a copyright line and the comment naming
+the upstream file), the port changes exactly the lines below (indentation and
 blank lines aside). `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays`, run by
 `make test` in CI, fails when a fence below misses a changed line or lists one the
 port no longer changes, and prints the fence it expects.
