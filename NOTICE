@@ -18,6 +18,8 @@ file names its upstream file and version in a header comment.
   pkg/manager: from pkg/manager/manager.go, pkg/manager/internal.go,
   pkg/manager/runnable_group.go, pkg/cluster/cluster.go and
   pkg/leaderelection/leader_election.go.
+  pkg/builder: from pkg/builder/controller.go, pkg/builder/options.go and
+  pkg/client/apiutil/apimachinery.go.
 
 - kro v0.10.0, https://github.com/kubernetes-sigs/kro
   Copyright The Kubernetes Authors.

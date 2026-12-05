@@ -25,7 +25,10 @@ and stop at runtime (kro-style reference-counted metadata informers).
   (`controller.New` adds one) is started, stopped and restarted by name; names
   are unique per manager; runnables that need leader election start once
   `Elected()` closes; `Start` stops non-leader runnables, then leader ones,
-  within `GracefulShutdownTimeout`. Never call `Unwatch`/`Stop`/`Release` from an event handler
+  within `GracefulShutdownTimeout`. `pkg/builder`: `For`/`Owns`/`Watches` take a
+  `client.Object` or a `schema.GroupVersionKind` and watch through `source.TypedKind`
+  on metadata objects; `Build` adds the controller to the manager last, so a
+  failed `Build` leaves the name free. Never call `Unwatch`/`Stop`/`Release` from an event handler
   of the informer it may stop: stopping waits for that handler.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.

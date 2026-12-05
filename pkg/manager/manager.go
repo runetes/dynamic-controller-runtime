@@ -92,7 +92,9 @@ type Manager interface {
 
 	// StopController ends the context of the named controller and returns
 	// once its Start has returned, with Start's error: a deliberate stop never
-	// ends the manager. The name stays taken: StartController starts the
+	// ends the manager. Once the manager's shutdown is stopping the
+	// controller, StopController waits for it and returns nil: the error goes
+	// to Manager.Start. The name stays taken: StartController starts the
 	// same controller again. Never call it from the controller's own
 	// Reconcile: stopping waits for that reconcile to return.
 	StopController(name string) error

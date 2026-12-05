@@ -96,6 +96,9 @@ type run struct {
 	// RemoveController or the manager's shutdown ends the run: its error then
 	// goes to whoever stopped it instead of ending the manager.
 	stopRequested bool
+	// byShutdown is set when the manager's shutdown requested the stop first:
+	// the run's error then goes to Start, not to a later StopController.
+	byShutdown bool
 	// err is Start's error on a requested stop, written before done closes.
 	err error
 }
@@ -251,12 +254,17 @@ func (cm *controllerManager) stopController(name string, remove bool) error {
 		delete(cm.named, name)
 		cm.runnables = slices.DeleteFunc(cm.runnables, func(o *runnable) bool { return o == e })
 	}
+	byShutdown := r != nil && r.byShutdown
 	cm.mu.Unlock()
 
 	if r == nil {
 		return nil
 	}
-	return r.wait(name)
+	err := r.wait(name)
+	if byShutdown {
+		return nil
+	}
+	return err
 }
 
 // Start implements Manager.
@@ -360,6 +368,7 @@ func (cm *controllerManager) stop() error {
 		}
 		// A run StopController already ends reports to that caller.
 		s := stopping{name: e.name, run: e.current, reports: !e.current.stopRequested}
+		e.current.byShutdown = s.reports
 		e.current.stopRequested = true
 		if e.needLeaderElection {
 			leaders = append(leaders, s)

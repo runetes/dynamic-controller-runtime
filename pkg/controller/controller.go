@@ -168,7 +168,10 @@ func NewTyped[request comparable](name string, mgr manager.Manager, options Type
 	if err != nil {
 		return nil, err
 	}
-	return c, mgr.Add(c)
+	if err := mgr.Add(c); err != nil {
+		return nil, err
+	}
+	return c, nil
 }
 
 // NewUnmanaged returns a new controller without adding it to a manager. The

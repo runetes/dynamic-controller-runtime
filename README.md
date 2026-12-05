@@ -15,7 +15,9 @@ controller-runtime namesakes over `pkg/client.Object`, so they work on
 `pkg/controller` add and remove watches on a running controller, and
 `pkg/manager` runs controllers with Lease leader election and starts, stops and
 restarts each one by name (`StartController`, `StopController`,
-`RemoveController`). Every difference from controller-runtime is listed in `docs/migration.md`.
+`RemoveController`). `pkg/builder` builds such a controller with
+`ControllerManagedBy(mgr).For(...).Owns(...).Complete(r)`, `For` and `Owns`
+taking an object or a `schema.GroupVersionKind`. Every difference from controller-runtime is listed in `docs/migration.md`.
 
 ## Development
 

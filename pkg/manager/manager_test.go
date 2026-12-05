@@ -254,6 +254,32 @@ func TestAnErrorOfADeliberatelyStoppedControllerGoesToItsCallerAndTheManagerRuns
 	require.NoError(t, stop())
 }
 
+func TestAStopControllerAfterShutdownBeganLeavesTheErrorToStart(t *testing.T) {
+	m := newManager(t, manager.Options{})
+	releaseFailed := errors.New("release failed")
+	started, cancelled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	require.NoError(t, m.Add(&funcRunnable{name: "failing", leader: true, fn: func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(cancelled)
+		<-release
+		return releaseFailed
+	}}))
+	stop := start(t, m)
+	<-started
+	managerErr := make(chan error, 1)
+	go func() { managerErr <- stop() }()
+	<-cancelled
+	controllerErr := make(chan error, 1)
+	go func() { controllerErr <- m.StopController("failing") }()
+	time.Sleep(50 * time.Millisecond) // let StopController find the run shutdown already ends
+
+	close(release)
+
+	assert.NoError(t, <-controllerErr, "shutdown, not StopController, ended the run")
+	assert.ErrorIs(t, <-managerErr, releaseFailed)
+}
+
 func TestStartControllerGivesUpWaitingForThePreviousRunWhenTheManagerStops(t *testing.T) {
 	grace := 100 * time.Millisecond
 	m := newManager(t, manager.Options{GracefulShutdownTimeout: &grace})

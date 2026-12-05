@@ -3,8 +3,38 @@
 Reference: `sigs.k8s.io/controller-runtime` v0.25.3. Migrating is mostly an
 import-path change, from `sigs.k8s.io/controller-runtime/pkg/<name>` to
 `github.com/runetes/dynamic-controller-runtime/pkg/<name>`. This page lists every
-other difference and why. Later iterations add `builder`, and the ported example
-that keeps this page honest.
+other difference and why. A later iteration adds the ported example that keeps
+this page honest.
+
+## builder
+
+- `ControllerManagedBy`, `TypedControllerManagedBy`, `For`, `Owns`, `Watches`,
+  `WatchesMetadata`, `WatchesRawSource`, `WithEventFilter`, `WithOptions`,
+  `WithLogConstructor`, `Named`, `Complete` and `Build` keep upstream's names, and
+  `WithPredicates`, `OnlyMetadata` and `MatchEveryOwner` its options. `For` adds no
+  predicate, as upstream.
+- `For`, `Owns`, `Watches` and `WatchesMetadata` take `any`: a `client.Object`, whose
+  kind is read from its `TypeMeta` when set and otherwise looked up in the manager's
+  scheme, or a `schema.GroupVersionKind` for a kind with no Go type
+  (`For(gvk)`). Anything else fails `Build`. Upstream takes a `client.Object` and
+  always asks the scheme. A `*metav1.PartialObjectMetadata` or unstructured object
+  must set its kind.
+- Every watch is metadata-only, so `OnlyMetadata` changes nothing and
+  `WatchesMetadata` is `Watches`. Handlers and predicates see
+  `*metav1.PartialObjectMetadata`.
+- `Owns` enqueues the `For` object's owner through
+  `handler.EnqueueRequestForOwnerGVK` (`OnlyControllerOwner` unless
+  `MatchEveryOwner`), so it needs no Go type for either kind.
+- `Build` creates the controller, adds every watch, then adds it to the manager;
+  upstream adds it to the manager first. A failed `Build` (an unresolvable kind,
+  a name already taken) leaves no controller behind and the name free. The
+  controller can be stopped and restarted by its name (by default the lowercase
+  `For` kind) with `Manager.StopController`/`StartController`.
+- The manager has no global controller options (`GetControllerOptions`), so
+  `GroupKindConcurrency` and the global `CacheSyncTimeout` do not apply; set them
+  through `WithOptions`. Names are checked per manager, without
+  `SkipNameValidation`. `WithLogConstructor` takes `func(*request) klog.Logger`,
+  which is `logr.Logger`.
 
 ## manager
 
@@ -20,7 +50,9 @@ that keeps this page honest.
   returns once its `Start` has (its informers are released); `StartController`
   starts it again; `RemoveController` stops it and frees the name. Upstream never
   stops a single controller. An error the controller's `Start` returns on such a
-  stop goes to the caller, not to the manager, which keeps running. Never call
+  stop goes to the caller, not to the manager, which keeps running; once the
+  manager's shutdown is stopping the controller, `StopController` waits for it
+  and returns `nil`, the error going to `Start`. Never call
   `StopController` or `RemoveController` from that controller's own `Reconcile`:
   stopping waits for the reconcile to return. `StartController` during a
   `StopController` waits for it, and fails once the manager stops.

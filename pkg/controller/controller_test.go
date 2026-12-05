@@ -13,10 +13,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	"github.com/runetes/dynamic-controller-runtime/pkg/controller"
+	"github.com/runetes/dynamic-controller-runtime/pkg/manager"
 	"github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
 	"github.com/runetes/dynamic-controller-runtime/pkg/source"
 )
@@ -161,6 +163,18 @@ func TestNewUnmanagedRequiresAReconcilerAndAName(t *testing.T) {
 
 	_, err = controller.NewUnmanaged("", controller.Options{Reconciler: script()})
 	require.ErrorContains(t, err, "Name")
+}
+
+func TestNewReturnsNoControllerWhenTheManagerRefusesIt(t *testing.T) {
+	m, err := manager.New(&rest.Config{Host: "https://127.0.0.1:1"}, manager.Options{})
+	require.NoError(t, err)
+	_, err = controller.New("taken", m, controller.Options{Reconciler: script()})
+	require.NoError(t, err)
+
+	c, err := controller.New("taken", m, controller.Options{Reconciler: script()})
+
+	require.ErrorContains(t, err, "already exists")
+	assert.Nil(t, c)
 }
 
 func TestAnErrorIsRequeuedThroughTheRateLimiterUntilItSucceeds(t *testing.T) {
