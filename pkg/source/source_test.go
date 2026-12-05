@@ -246,12 +246,27 @@ func TestStopBeforeStartIsANoOp(t *testing.T) {
 	require.NoError(t, src.(source.StoppableSource).Stop())
 }
 
-func TestStartTwiceFails(t *testing.T) {
+func TestStartTwiceWhileRunningFails(t *testing.T) {
 	src := source.KindGVR(newFakeCache(), configMaps, &handler.EnqueueRequestForObject{})
 	q := newQueue(t)
 	require.NoError(t, src.Start(t.Context(), q))
 
-	require.Error(t, src.Start(t.Context(), q))
+	require.ErrorContains(t, src.Start(t.Context(), q), "already running")
+}
+
+func TestAStoppedKindStartsAgainAndDeliversAgain(t *testing.T) {
+	c := newFakeCache()
+	q := newQueue(t)
+	src := source.KindGVR(c, configMaps, &handler.EnqueueRequestForObject{})
+	startSynced(t, src, q)
+	require.NoError(t, src.(source.StoppableSource).Stop())
+
+	startSynced(t, src, q)
+	c.add(configMap("restarted"))
+
+	assert.Equal(t, 1, c.watching())
+	got, _ := q.Get()
+	assert.Equal(t, request("restarted"), got)
 }
 
 func TestWaitForSyncReportsATimeoutAndGivesUp(t *testing.T) {

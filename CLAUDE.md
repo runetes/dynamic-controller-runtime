@@ -20,7 +20,12 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - `pkg/source`: `Kind`/`KindGVK`/`KindGVR` acquire a watch from the cache and are
   `StoppableSource`s (`Stop` releases it). `pkg/controller`: `Watch` returns a
   `WatchHandle`, `Unwatch` stops that source; `Start` stops every watch, then
-  drains the workers. Never call `Unwatch`/`Stop`/`Release` from an event handler
+  drains the workers; it keeps its watches, so a controller (and a Kind source)
+  starts again once its `Start` returned. `pkg/manager`: a `NamedRunnable`
+  (`controller.New` adds one) is started, stopped and restarted by name; names
+  are unique per manager; runnables that need leader election start once
+  `Elected()` closes; `Start` stops non-leader runnables, then leader ones,
+  within `GracefulShutdownTimeout`. Never call `Unwatch`/`Stop`/`Release` from an event handler
   of the informer it may stop: stopping waits for that handler.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.

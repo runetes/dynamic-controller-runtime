@@ -15,6 +15,9 @@ file names its upstream file and version in a header comment.
   pkg/internal/source/event_handler.go.
   pkg/controller: from pkg/controller/controller.go and
   pkg/internal/controller/controller.go.
+  pkg/manager: from pkg/manager/manager.go, pkg/manager/internal.go,
+  pkg/manager/runnable_group.go, pkg/cluster/cluster.go and
+  pkg/leaderelection/leader_election.go.
 
 - kro v0.10.0, https://github.com/kubernetes-sigs/kro
   Copyright The Kubernetes Authors.

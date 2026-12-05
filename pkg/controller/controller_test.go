@@ -4,6 +4,7 @@ package controller_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/klog/v2"
 
 	"github.com/runetes/dynamic-controller-runtime/pkg/controller"
 	"github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
@@ -416,23 +418,121 @@ func TestWatchReturnsTheErrorOfASourceAddedWhileRunning(t *testing.T) {
 	require.ErrorIs(t, err, boom)
 }
 
-func TestStartTwiceFails(t *testing.T) {
+func TestStartWhileRunningFails(t *testing.T) {
 	c := newController(t, controller.Options{Reconciler: script()})
 	run(t, c)
 
-	require.ErrorContains(t, c.Start(t.Context()), "more than once")
+	require.ErrorContains(t, c.Start(t.Context()), "already running")
 }
 
-func TestWatchAfterTheControllerStoppedFails(t *testing.T) {
-	c := newController(t, controller.Options{Reconciler: script()})
-	stop := run(t, c)
-	_, err := c.Watch(enqueue())
+func TestAStoppedControllerStartsAgainWithItsWatchesAndTheOnesAddedMeanwhile(t *testing.T) {
+	r := script()
+	c := newController(t, controller.Options{Reconciler: r})
+	_, err := c.Watch(enqueue(request("kept")))
 	require.NoError(t, err)
+	unwatched, err := c.Watch(enqueue(request("unwatched")))
+	require.NoError(t, err)
+	stop := run(t, c)
+	r.waitCalls(t, 2)
 	require.NoError(t, stop())
 
-	_, err = c.Watch(enqueue())
+	require.NoError(t, c.Unwatch(unwatched))
+	_, err = c.Watch(enqueue(request("added-while-stopped")))
+	require.NoError(t, err)
+	run(t, c)
 
-	require.ErrorContains(t, err, "stopped")
+	got := map[reconcile.Request]bool{}
+	for range 2 {
+		select {
+		case req := <-r.seen:
+			got[req] = true
+		case <-time.After(waitTimeout):
+			t.Fatalf("restarted controller reconciled %v only", got)
+		}
+	}
+	assert.Equal(t, map[reconcile.Request]bool{request("kept"): true, request("added-while-stopped"): true}, got)
+	r.assertNoMoreCalls(t, 100*time.Millisecond)
+}
+
+// runCounter is a restartable source that records the context of each Start.
+type runCounter struct {
+	mu     sync.Mutex
+	starts []context.Context
+}
+
+func (s *runCounter) Start(ctx context.Context, _ workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.starts = append(s.starts, ctx)
+	return nil
+}
+
+func (s *runCounter) started() []context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.starts)
+}
+
+// logGate blocks the first controller-wide LogConstructor call (nil request)
+// after arm until release: the controller makes one in Watch between choosing
+// the run and starting the source, which holds a Watch in that window.
+type logGate struct {
+	armed    atomic.Bool
+	entered  chan struct{}
+	released chan struct{}
+}
+
+func newLogGate() *logGate {
+	return &logGate{entered: make(chan struct{}), released: make(chan struct{})}
+}
+
+func (g *logGate) constructor(req *reconcile.Request) klog.Logger {
+	if req == nil && g.armed.CompareAndSwap(true, false) {
+		close(g.entered)
+		<-g.released
+	}
+	return klog.Background()
+}
+
+func TestAWatchCaughtByARestartStartsOnlyInTheNewRun(t *testing.T) {
+	gate := newLogGate()
+	r := script()
+	c := newController(t, controller.Options{Reconciler: r, LogConstructor: gate.constructor})
+	_, err := c.Watch(enqueue(request("workers-started")))
+	require.NoError(t, err)
+	src := &runCounter{}
+	stopFirst := run(t, c)
+	r.waitCalls(t, 1) // Start made its last controller-wide log call
+	gate.armed.Store(true)
+	watched := make(chan error, 1)
+	go func() { _, err := c.Watch(src); watched <- err }()
+	<-gate.entered // Watch chose the first run and has not started src yet
+
+	require.NoError(t, stopFirst())
+	run(t, c) // the second run starts src, still watched
+	require.Eventually(t, func() bool { return len(src.started()) == 1 }, waitTimeout, time.Millisecond)
+	close(gate.released)
+	require.NoError(t, <-watched)
+
+	starts := src.started()
+	require.Len(t, starts, 1, "the stale Watch must not start the source again")
+	assert.NoError(t, starts[0].Err(), "the source runs with the live run's context")
+}
+
+func TestUnwatchOfAnotherControllersHandleFailsAndKeepsItsOwnWatch(t *testing.T) {
+	a := newController(t, controller.Options{Reconciler: script()})
+	b := newController(t, controller.Options{Reconciler: script()})
+	fromA, err := a.Watch(newCtxSource())
+	require.NoError(t, err)
+	bSource := newCtxSource()
+	_, err = b.Watch(bSource)
+	require.NoError(t, err)
+	run(t, b)
+	bCtx := bSource.started(t)
+
+	require.ErrorContains(t, b.Unwatch(fromA), "another controller")
+
+	assert.NoError(t, bCtx.Err(), "b's own watch with the same sequence number keeps running")
 }
 
 func TestReconcileIDIsSetInTheReconcileContext(t *testing.T) {

@@ -41,9 +41,12 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
+	"github.com/runetes/dynamic-controller-runtime/pkg/manager"
 	"github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
 	"github.com/runetes/dynamic-controller-runtime/pkg/source"
 )
+
+var _ manager.NamedRunnable = &typedController[reconcile.Request]{}
 
 // errReconciliationTimeout is the cause of a reconcile context that hit
 // Options.ReconciliationTimeout.
@@ -110,15 +113,17 @@ type TypedController[request comparable] interface {
 	reconcile.TypedReconciler[request]
 
 	// Watch watches the provided Source and returns the handle Unwatch takes.
-	// Before Start the source is held until Start. On a running controller
-	// the source starts at once, and Watch returns once a SyncingSource has
-	// synced, or with its error (and nothing left watching).
+	// On a controller that is not running the source is held until the next
+	// Start. On a running controller the source starts at once, and Watch
+	// returns once a SyncingSource has synced, or with its error (and
+	// nothing left watching).
 	Watch(src source.TypedSource[request]) (WatchHandle, error)
 
 	// Unwatch stops the watch h: it ends the context its source was started
 	// with and calls Stop on a source.StoppableSource, returning once that
-	// Stop has. Requests the source already queued are still reconciled. A
-	// handle that is not (or no longer) watched is a no-op.
+	// Stop has, and the source is not started again. Requests the source
+	// already queued are still reconciled. A handle that is not (or no
+	// longer) watched is a no-op; a handle of another controller is an error.
 	//
 	// Never call Unwatch from an event handler or predicate of a source
 	// whose informer it would stop: stopping the informer waits for that
@@ -127,8 +132,11 @@ type TypedController[request comparable] interface {
 
 	// Start starts the controller. Start blocks until the context is closed
 	// or a source fails to start. Once the context is closed it stops every
-	// watch, waits for in-flight reconciles to finish and returns. A
-	// controller starts once.
+	// watch, waits for in-flight reconciles to finish and returns. Once
+	// Start returned, the controller can start again: it starts every source
+	// still watched again, with a new queue, so each source must support
+	// being started again after the context of its last Start ended (Kind
+	// and Func sources do). Start while running is an error.
 	Start(ctx context.Context) error
 
 	// GetLogger returns this controller logger prefilled with basic information.
@@ -137,7 +145,31 @@ type TypedController[request comparable] interface {
 
 // WatchHandle identifies one Watch of one controller. The zero value
 // identifies no watch.
-type WatchHandle struct{ id uint64 }
+type WatchHandle struct {
+	id uint64
+	// owner is the controller that returned the handle.
+	owner any
+}
+
+// New returns a new Controller added to the Manager, which starts it (once
+// elected, unless Options.NeedLeaderElection is false) and starts and stops it
+// by name (Manager.StartController, StopController, RemoveController). The
+// name must be unique within mgr.
+func New(name string, mgr manager.Manager, options Options) (Controller, error) {
+	return NewTyped(name, mgr, options)
+}
+
+// NewTyped returns a new typed controller registered with the Manager; see New.
+func NewTyped[request comparable](name string, mgr manager.Manager, options TypedOptions[request]) (TypedController[request], error) {
+	if options.Logger.GetSink() == nil {
+		options.Logger = mgr.GetLogger()
+	}
+	c, err := NewTypedUnmanaged(name, options)
+	if err != nil {
+		return nil, err
+	}
+	return c, mgr.Add(c)
+}
 
 // NewUnmanaged returns a new controller without adding it to a manager. The
 // caller is responsible for starting the returned controller.
@@ -215,12 +247,18 @@ type typedController[request comparable] struct {
 	leaderElected           *bool
 	reconciliationTimeout   time.Duration
 
-	mu      sync.Mutex
-	started bool
-	stopped bool
-	// ctx is the context of the running controller, parent of every watch's.
-	ctx     context.Context
-	queue   workqueue.TypedRateLimitingInterface[request]
+	mu sync.Mutex
+	// running is true from Start until it returns.
+	running bool
+	// live is true while Start runs and has not begun stopping: a new watch
+	// starts at once.
+	live bool
+	// ctx is the context of the running controller, parent of every watch's;
+	// queue is the queue of that run.
+	ctx   context.Context
+	queue workqueue.TypedRateLimitingInterface[request]
+	// gen numbers the runs: Start increments it.
+	gen     uint64
 	lastID  uint64
 	watches map[uint64]*watch[request]
 }
@@ -233,7 +271,11 @@ type watch[request comparable] struct {
 	// not started.
 	cancel context.CancelFunc
 
-	mu      sync.Mutex // serialises starting and stopping src
+	mu sync.Mutex // serialises starting and stopping src
+	// gen, started and stopped describe the run of the controller the watch
+	// belongs to; Start resets them under the controller's mu. A start for
+	// another run is dropped.
+	gen     uint64
 	started bool
 	stopped bool
 }
@@ -265,22 +307,20 @@ func (c *typedController[request]) Watch(src source.TypedSource[request]) (Watch
 		return WatchHandle{}, errors.New("must specify a non-nil source")
 	}
 	c.mu.Lock()
-	if c.stopped {
-		c.mu.Unlock()
-		return WatchHandle{}, fmt.Errorf("controller %s is stopped", c.name)
-	}
 	c.lastID++
-	h := WatchHandle{id: c.lastID}
-	w := &watch[request]{src: src}
+	h := WatchHandle{id: c.lastID, owner: c}
+	w := &watch[request]{src: src, gen: c.gen}
+	gen := c.gen
 	c.watches[h.id] = w
-	if !c.started {
+	if !c.live {
 		c.mu.Unlock()
 		return h, nil
 	}
 	ctx := c.watchContextLocked(w)
+	queue := c.queue
 	c.mu.Unlock()
 
-	if err := c.startWatch(ctx, w); err != nil {
+	if err := c.startWatch(ctx, w, queue, gen); err != nil {
 		c.mu.Lock()
 		delete(c.watches, h.id)
 		c.mu.Unlock()
@@ -291,6 +331,12 @@ func (c *typedController[request]) Watch(src source.TypedSource[request]) (Watch
 
 // Unwatch implements controller.Controller.
 func (c *typedController[request]) Unwatch(h WatchHandle) error {
+	if h == (WatchHandle{}) {
+		return nil
+	}
+	if h.owner != any(c) {
+		return fmt.Errorf("controller %s: the watch handle belongs to another controller", c.name)
+	}
 	c.mu.Lock()
 	w, ok := c.watches[h.id]
 	delete(c.watches, h.id)
@@ -309,6 +355,10 @@ func (c *typedController[request]) NeedLeaderElection() bool {
 	return *c.leaderElected
 }
 
+// Name implements manager.NamedRunnable: the manager starts and stops the
+// controller under this name.
+func (c *typedController[request]) Name() string { return c.name }
+
 // GetLogger returns this controller's logger.
 func (c *typedController[request]) GetLogger() klog.Logger {
 	return c.logConstructor(nil)
@@ -317,29 +367,40 @@ func (c *typedController[request]) GetLogger() klog.Logger {
 // Start implements controller.Controller.
 func (c *typedController[request]) Start(ctx context.Context) error {
 	c.mu.Lock()
-	if c.started {
+	if c.running {
 		c.mu.Unlock()
-		return errors.New("controller was started more than once. This is likely to be caused by being added to a manager multiple times")
+		return fmt.Errorf("controller %s is already running. This is likely to be caused by being added to a manager multiple times", c.name)
 	}
-	c.started = true
+	c.running, c.live = true, true
+	defer func() {
+		c.mu.Lock()
+		c.running = false
+		c.mu.Unlock()
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	c.ctx = ctx
-	c.queue = c.newQueue(c.name, c.rateLimiter)
+	queue := c.newQueue(c.name, c.rateLimiter)
+	c.queue = queue
+	c.gen++
+	gen := c.gen
 	pending := make(map[*watch[request]]context.Context, len(c.watches))
 	for _, w := range c.watches {
+		w.mu.Lock()
+		w.gen, w.started, w.stopped = gen, false, false
+		w.mu.Unlock()
 		pending[w] = c.watchContextLocked(w)
 	}
 	c.mu.Unlock()
 
 	go func() {
 		<-ctx.Done()
-		c.queue.ShutDown()
+		queue.ShutDown()
 	}()
 
 	// Launch the sources before the workers, so that the first reconciles see
 	// every source synced.
-	if err := c.startWatches(pending); err != nil {
+	if err := c.startWatches(pending, queue, gen); err != nil {
 		cancel()
 		return errors.Join(err, c.stopWatches())
 	}
@@ -349,7 +410,7 @@ func (c *typedController[request]) Start(ctx context.Context) error {
 	var workers sync.WaitGroup
 	for range c.maxConcurrentReconciles {
 		workers.Go(func() {
-			for c.processNextWorkItem(ctx) {
+			for c.processNextWorkItem(ctx, queue) {
 			}
 		})
 	}
@@ -372,7 +433,7 @@ func (c *typedController[request]) watchContextLocked(w *watch[request]) context
 	return ctx
 }
 
-func (c *typedController[request]) startWatches(pending map[*watch[request]]context.Context) error {
+func (c *typedController[request]) startWatches(pending map[*watch[request]]context.Context, queue workqueue.TypedRateLimitingInterface[request], gen uint64) error {
 	var (
 		wg   sync.WaitGroup
 		mu   sync.Mutex
@@ -380,7 +441,7 @@ func (c *typedController[request]) startWatches(pending map[*watch[request]]cont
 	)
 	for w, ctx := range pending {
 		wg.Go(func() {
-			if err := c.startWatch(ctx, w); err != nil {
+			if err := c.startWatch(ctx, w, queue, gen); err != nil {
 				mu.Lock()
 				errs = append(errs, err)
 				mu.Unlock()
@@ -391,17 +452,18 @@ func (c *typedController[request]) startWatches(pending map[*watch[request]]cont
 	return errors.Join(errs...)
 }
 
-// startWatch starts w's source with ctx and waits for a SyncingSource to sync.
-// A source stopped before it started is not started.
-func (c *typedController[request]) startWatch(ctx context.Context, w *watch[request]) error {
+// startWatch starts w's source with ctx for run gen and waits for a
+// SyncingSource to sync. A source stopped before it started, or already handed
+// to a later run (a Watch that raced a restart), is not started.
+func (c *typedController[request]) startWatch(ctx context.Context, w *watch[request], queue workqueue.TypedRateLimitingInterface[request], gen uint64) error {
 	log := c.logConstructor(nil).WithValues("source", sourceName(w.src))
 	w.mu.Lock()
-	if w.stopped {
+	if w.stopped || w.gen != gen {
 		w.mu.Unlock()
 		return nil
 	}
 	log.Info("Starting EventSource")
-	err := w.src.Start(ctx, c.queue)
+	err := w.src.Start(ctx, queue)
 	w.started = err == nil
 	w.mu.Unlock()
 	if err != nil {
@@ -422,12 +484,12 @@ func (c *typedController[request]) startWatch(ctx context.Context, w *watch[requ
 	return nil
 }
 
-// stopWatches stops every watch, at once, and forbids new ones.
+// stopWatches stops every watch, at once, and holds new ones until the next
+// Start. The watches are kept, so the next Start starts them again.
 func (c *typedController[request]) stopWatches() error {
 	c.mu.Lock()
-	c.stopped = true
+	c.live = false
 	ws := slices.Collect(maps.Values(c.watches))
-	clear(c.watches)
 	c.mu.Unlock()
 
 	errs := make([]error, len(ws))
@@ -459,17 +521,17 @@ func (w *watch[request]) stop() error {
 
 // processNextWorkItem reads a single work item off the workqueue and
 // processes it. It returns false once the queue is shut down and drained.
-func (c *typedController[request]) processNextWorkItem(ctx context.Context) bool {
-	req, shutdown := c.queue.Get()
+func (c *typedController[request]) processNextWorkItem(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request]) bool {
+	req, shutdown := queue.Get()
 	if shutdown {
 		return false
 	}
-	defer c.queue.Done(req)
-	c.reconcileHandler(ctx, req)
+	defer queue.Done(req)
+	c.reconcileHandler(ctx, queue, req)
 	return true
 }
 
-func (c *typedController[request]) reconcileHandler(ctx context.Context, req request) {
+func (c *typedController[request]) reconcileHandler(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request], req request) {
 	log := c.logConstructor(&req)
 	reconcileID := uuid.NewUUID()
 	log = log.WithValues("reconcileID", reconcileID)
@@ -481,7 +543,7 @@ func (c *typedController[request]) reconcileHandler(ctx context.Context, req req
 	switch {
 	case err != nil:
 		if !errors.Is(err, reconcile.TerminalError(nil)) {
-			c.queue.AddRateLimited(req)
+			queue.AddRateLimited(req)
 		}
 		if result.RequeueAfter > 0 || result.Requeue {
 			log.Info("Warning: Reconciler returned both a result with either RequeueAfter or Requeue set and a non-nil error. RequeueAfter and Requeue will always be ignored if the error is non-nil.")
@@ -489,14 +551,14 @@ func (c *typedController[request]) reconcileHandler(ctx context.Context, req req
 		log.Error(err, "Reconciler error")
 	case result.RequeueAfter > 0:
 		log.V(5).Info(fmt.Sprintf("Reconcile done, requeueing after %s", result.RequeueAfter))
-		c.queue.Forget(req)
-		c.queue.AddAfter(req, result.RequeueAfter)
+		queue.Forget(req)
+		queue.AddAfter(req, result.RequeueAfter)
 	case result.Requeue:
 		log.V(5).Info("Reconcile done, requeueing")
-		c.queue.AddRateLimited(req)
+		queue.AddRateLimited(req)
 	default:
 		log.V(5).Info("Reconcile successful")
-		c.queue.Forget(req)
+		queue.Forget(req)
 	}
 }
 

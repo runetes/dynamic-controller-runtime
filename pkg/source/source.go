@@ -151,9 +151,15 @@ type kind[object client.Object, request comparable] struct {
 	handler    handler.TypedEventHandler[object, request]
 	predicates []predicate.TypedPredicate[object]
 
-	mu      sync.Mutex
-	started bool
-	cancel  context.CancelFunc
+	mu sync.Mutex
+	// current is the latest run, nil before the first Start.
+	current *kindRun
+}
+
+// kindRun is one Start of a kind source, from Start until its watch is
+// released.
+type kindRun struct {
+	cancel context.CancelFunc
 	// startedErr receives the error that ended the start, or is closed once
 	// the handler has the initial list.
 	startedErr chan error
@@ -186,38 +192,42 @@ func (k *kind[object, request]) validate() error {
 
 // Start acquires the watch in the background; WaitForSync reports when the
 // handler has the initial list. The watch is released when ctx ends or on Stop.
+// Once released, the source can start again, so a restarted controller reuses
+// it.
 func (k *kind[object, request]) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request]) error {
 	if err := k.validate(); err != nil {
 		return err
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.started {
-		return fmt.Errorf("%s was started more than once", k)
+	if k.current != nil && !closed(k.current.done) {
+		return fmt.Errorf("%s is already running", k)
 	}
-	k.started = true
-	ctx, k.cancel = context.WithCancel(ctx)
-	k.startedErr = make(chan error, 1) // buffered so that the goroutine never blocks on a WaitForSync nobody calls
-	k.done = make(chan struct{})
-	go k.run(ctx, queue)
+	run := &kindRun{
+		startedErr: make(chan error, 1), // buffered so that the goroutine never blocks on a WaitForSync nobody calls
+		done:       make(chan struct{}),
+	}
+	ctx, run.cancel = context.WithCancel(ctx)
+	k.current = run
+	go k.run(ctx, run, queue)
 	return nil
 }
 
-func (k *kind[object, request]) run(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request]) {
-	defer close(k.done)
+func (k *kind[object, request]) run(ctx context.Context, run *kindRun, queue workqueue.TypedRateLimitingInterface[request]) {
+	defer close(run.done)
 	gvr, err := k.resource(ctx)
 	if err != nil {
-		k.startedErr <- err
+		run.startedErr <- err
 		return
 	}
 	reg, err := k.cache.Acquire(ctx, gvr, newEventHandler(ctx, queue, k.handler, k.predicates))
 	if err != nil {
-		k.startedErr <- fmt.Errorf("%s: %w", k, err)
+		run.startedErr <- fmt.Errorf("%s: %w", k, err)
 		return
 	}
-	close(k.startedErr)
+	close(run.startedErr)
 	<-ctx.Done()
-	k.releaseErr = k.cache.Release(reg)
+	run.releaseErr = k.cache.Release(reg)
 }
 
 // resource maps the source's kind to a resource, retrying until ctx ends: a
@@ -256,16 +266,16 @@ func (k *kind[object, request]) resource(ctx context.Context) (schema.GroupVersi
 // cancelled, a timeout error otherwise.
 func (k *kind[object, request]) WaitForSync(ctx context.Context) error {
 	k.mu.Lock()
-	started, startedErr, cancel := k.started, k.startedErr, k.cancel
+	run := k.current
 	k.mu.Unlock()
-	if !started {
+	if run == nil {
 		return fmt.Errorf("%s: WaitForSync called before Start", k)
 	}
 	select {
-	case err := <-startedErr:
+	case err := <-run.startedErr:
 		return err
 	case <-ctx.Done():
-		cancel()
+		run.cancel()
 		if errors.Is(ctx.Err(), context.Canceled) {
 			return nil
 		}
@@ -278,14 +288,14 @@ func (k *kind[object, request]) WaitForSync(ctx context.Context) error {
 // stopping the informer waits for that handler to return.
 func (k *kind[object, request]) Stop() error {
 	k.mu.Lock()
-	started, cancel, done := k.started, k.cancel, k.done
+	run := k.current
 	k.mu.Unlock()
-	if !started {
+	if run == nil {
 		return nil
 	}
-	cancel()
-	<-done
-	return k.releaseErr
+	run.cancel()
+	<-run.done
+	return run.releaseErr
 }
 
 func (k *kind[object, request]) String() string {
@@ -310,6 +320,15 @@ func (f TypedFunc[request]) Start(ctx context.Context, queue workqueue.TypedRate
 
 func (f TypedFunc[request]) String() string {
 	return fmt.Sprintf("func source: %p", f)
+}
+
+func closed(ch <-chan struct{}) bool {
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
 }
 
 func isNil(arg any) bool {

@@ -3,10 +3,67 @@
 Reference: `sigs.k8s.io/controller-runtime` v0.25.3. Migrating is mostly an
 import-path change, from `sigs.k8s.io/controller-runtime/pkg/<name>` to
 `github.com/runetes/dynamic-controller-runtime/pkg/<name>`. This page lists every
-other difference and why. Later iterations add `builder` and `manager`, and the
-ported example that keeps this page honest.
+other difference and why. Later iterations add `builder`, and the ported example
+that keeps this page honest.
+
+## manager
+
+- `Manager` keeps `Add`, `Elected`, `Start`, `GetConfig`, `GetHTTPClient`,
+  `GetScheme`, `GetCache`, `GetRESTMapper` and `GetLogger`. It has no
+  `GetClient`, `GetAPIReader`, `GetFieldIndexer` or event recorders (the library
+  ships no client), no metrics, health, pprof or webhook servers
+  (`AddMetricsServerExtraHandler`, `AddHealthzCheck`, `AddReadyzCheck`,
+  `GetWebhookServer`), and no `GetControllerOptions` or `GetConverterRegistry`.
+  Run those on a controller-runtime manager and `Add` this manager to it.
+- `StartController`, `StopController` and `RemoveController(name string) error`
+  are additions. `StopController` ends the named controller's context and
+  returns once its `Start` has (its informers are released); `StartController`
+  starts it again; `RemoveController` stops it and frees the name. Upstream never
+  stops a single controller. An error the controller's `Start` returns on such a
+  stop goes to the caller, not to the manager, which keeps running. Never call
+  `StopController` or `RemoveController` from that controller's own `Reconcile`:
+  stopping waits for the reconcile to return. `StartController` during a
+  `StopController` waits for it, and fails once the manager stops.
+- Runnables run under a context that does not end with `Start`'s: when it ends,
+  the manager cancels the runnables without leader election first, waits for
+  them, then cancels and waits for the leader ones, as upstream's runnable
+  groups do.
+- A `Runnable` that also has `Name() string` (`NamedRunnable`, which every
+  controller is) is addressable by name. Names are unique per manager, not
+  process-wide, so a removed controller's name can be used again.
+- `NeedLeaderElection() bool` is an addition: the manager is a `Runnable` and a
+  `LeaderElectionRunnable`, so `crmgr.Add(mgr)` on a controller-runtime manager
+  compiles without either importing the other. It returns `true` unless this
+  manager runs its own leader election.
+- `Options` keeps `Scheme` (default client-go's `scheme.Scheme`),
+  `MapperProvider`, `HTTPClient`, `Cache` (this library's `cache.Options`),
+  `NewCache` (a plain func type), `Logger` (`klog.Logger`, which is
+  `logr.Logger`), the leader election options with upstream's names and defaults
+  (`LeaderElection`, `LeaderElectionResourceLock`, `LeaderElectionNamespace`,
+  `LeaderElectionID`, `LeaderElectionConfig`, `LeaderElectionReleaseOnCancel`,
+  `LeaderElectionLabels`, `LeaderElectionResourceLockInterface`, `LeaseDuration`,
+  `RenewDeadline`, `RetryPeriod`) and `GracefulShutdownTimeout`. Absent:
+  `Metrics`, `HealthProbeBindAddress`, `ReadinessEndpointName`,
+  `LivenessEndpointName`, `PprofBindAddress`, `WebhookServer`, `BaseContext`,
+  `EventBroadcaster` and `Controller` (global controller options). Leader
+  election records no events.
+- There are no runnable groups for caches, webhooks or HTTP servers: the cache
+  has no `Start` (informers start with their first watch), so shutdown stops the
+  runnables that do not need leader election, then those that do, then leader
+  election. No warmup runnables.
 
 ## controller
+
+- `New(name, mgr, options)` and `NewTyped` add the controller to the manager as
+  upstream does, but the name only has to be unique within that manager.
+- A controller can start again once `Start` returned, with every source still
+  watched and a fresh queue: that is how `Manager.StartController` restarts it.
+  `Start` while running fails ("already running"); upstream fails on any second
+  `Start`. A `Watch` on a controller that is not running is held for its next
+  `Start`, where upstream fails after `Start` returned. Every source must accept
+  `Start` again once the context of its previous `Start` ended (Kind and Func
+  sources do).
+- `Name() string` is an addition, used by the manager.
 
 - `Controller.Watch(src)` returns `(WatchHandle, error)` instead of `error`:
   `err := c.Watch(src)` becomes `_, err := c.Watch(src)`. Keep the handle to
@@ -16,16 +73,14 @@ ported example that keeps this page honest.
   the watch is released; requests already queued are still reconciled. Upstream
   never removes a watch. Never call it from an event handler, map function or
   predicate of the source whose informer it would stop: stopping the informer
-  waits for that handler. Calling it from `Reconcile` is safe.
+  waits for that handler. Calling it from `Reconcile` is safe. A handle returned
+  by another controller is an error.
 - `Watch` on a running controller returns once a `SyncingSource` has synced (or
   with its error, after `CacheSyncTimeout`), where upstream returns as soon as the
-  source started. `Watch` after `Start` returned fails.
+  source started.
 - When its context ends, `Start` stops every watch, releasing their informers,
   before waiting for the workers. Upstream leaves its sources' event handlers on
   the shared informers.
-- Only `NewUnmanaged` and `NewTypedUnmanaged` exist so far; `New(name, mgr, opts)`
-  comes with the manager. There is no global name check: names are unique per
-  manager, so a stopped controller can be recreated under its name.
 - `Options` has no `SkipNameValidation` (no global name set), `UsePriorityQueue`
   (no priority queue; the default `RateLimiter` is
   `workqueue.DefaultTypedControllerRateLimiter`, upstream's non-priority-queue
@@ -49,7 +104,9 @@ ported example that keeps this page honest.
   by its GroupVersionKind or GroupVersionResource.
 - `StoppableSource` (`Stop() error`) is an addition; every Kind source implements
   it. `Stop` releases that source's watch on the shared informer.
-- A Kind source releases its watch when the context given to `Start` ends.
+- A Kind source releases its watch when the context given to `Start` ends, and
+  can then `Start` again (a restarted controller reuses it); `Start` while it
+  runs fails. Upstream's Kind starts once.
 - `Func`/`TypedFunc` are as upstream. `Channel`, `Informer` and `WithPredicates`/
   `WithBufferSize` are absent.
 
