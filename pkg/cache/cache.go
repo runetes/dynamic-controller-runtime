@@ -20,11 +20,15 @@ import (
 	"sync"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/restmapper"
 	toolscache "k8s.io/client-go/tools/cache"
 )
 
@@ -39,6 +43,10 @@ type Options struct {
 	// SyncPeriod is how often every informer redelivers each object as an
 	// update; nil means 10 hours, as in controller-runtime.
 	SyncPeriod *time.Duration
+	// Mapper maps a GroupVersionKind to the resource its informer lists; nil
+	// builds one from API discovery, which rediscovers on a kind it does not
+	// know, so a CRD installed later resolves.
+	Mapper meta.RESTMapper
 }
 
 // Cache hands out watches on metadata-only informers, one informer per
@@ -58,6 +66,9 @@ type Cache interface {
 	Release(reg *Registration) error
 	// ActiveInformers lists the resources whose informer is running.
 	ActiveInformers() []schema.GroupVersionResource
+	// RESTMapper is the mapper sources use to turn a GroupVersionKind into
+	// the GroupVersionResource they acquire.
+	RESTMapper() meta.RESTMapper
 }
 
 // Registration is one watch: an event handler added to a shared informer.
@@ -101,11 +112,27 @@ func New(cfg *rest.Config, opts Options) (Cache, error) {
 	if opts.SyncPeriod != nil {
 		resync = *opts.SyncPeriod
 	}
-	return newInformerCache(client, resync), nil
+	mapper := opts.Mapper
+	if mapper == nil {
+		var dc *discovery.DiscoveryClient
+		if opts.HTTPClient != nil {
+			dc, err = discovery.NewDiscoveryClientForConfigAndClient(cfg, opts.HTTPClient)
+		} else {
+			dc, err = discovery.NewDiscoveryClientForConfig(cfg)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("discovery client: %w", err)
+		}
+		mapper = restmapper.NewDeferredDiscoveryRESTMapper(memory.NewMemCacheClient(dc))
+	}
+	c := newInformerCache(client, resync)
+	c.mapper = mapper
+	return c, nil
 }
 
 type informerCache struct {
 	client metadata.Interface
+	mapper meta.RESTMapper
 	resync time.Duration
 
 	mu        sync.Mutex
@@ -204,6 +231,8 @@ func (c *informerCache) Release(reg *Registration) error {
 	}
 	return nil
 }
+
+func (c *informerCache) RESTMapper() meta.RESTMapper { return c.mapper }
 
 func (c *informerCache) ActiveInformers() []schema.GroupVersionResource {
 	c.mu.Lock()

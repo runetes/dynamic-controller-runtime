@@ -2,6 +2,7 @@
 package cache
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -48,12 +49,26 @@ func (r *recorder) waitFor(t *testing.T, name string) {
 	}
 }
 
-func (r *recorder) assertNothingAdded(t *testing.T) {
+// quietPeriod is how long a released handler is watched for a late event,
+// after a later sentinel event has already reached the kept handler.
+const quietPeriod = 500 * time.Millisecond
+
+// assertNotAddedWithin fails t if an add event for one of names reaches r
+// within d; events for other names, created before the release, are skipped.
+// It blocks for d, so a delivery lagging behind the kept handler's is caught
+// instead of racing a non-blocking read.
+func (r *recorder) assertNotAddedWithin(t *testing.T, d time.Duration, names ...string) {
 	t.Helper()
-	select {
-	case got := <-r.added:
-		t.Errorf("released handler still received an add event for %q", got)
-	default:
+	deadline := time.After(d)
+	for {
+		select {
+		case got := <-r.added:
+			if slices.Contains(names, got) {
+				t.Errorf("released handler still received an add event for %q", got)
+			}
+		case <-deadline:
+			return
+		}
 	}
 }
 
@@ -97,9 +112,14 @@ func TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther(t *testing.
 
 	require.NoError(t, c.cache.Release(releasedReg))
 	c.createConfigMap(t, "after-release")
+	c.createConfigMap(t, "sentinel")
 
 	kept.waitFor(t, "after-release")
-	released.assertNothingAdded(t)
+	// The informer distributes events in order, so once the kept handler has
+	// the sentinel, "after-release" was distributed to every listener still
+	// registered; the released one must stay silent.
+	kept.waitFor(t, "sentinel")
+	released.assertNotAddedWithin(t, quietPeriod, "after-release", "sentinel")
 	assert.Equal(t, []schema.GroupVersionResource{configMaps}, c.cache.ActiveInformers())
 	assert.False(t, keptReg.shared.informer.IsStopped())
 }

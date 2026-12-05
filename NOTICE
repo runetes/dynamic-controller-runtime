@@ -11,6 +11,10 @@ file names its upstream file and version in a header comment.
   internal/testenv: kube-apiserver flags from pkg/internal/testing/controlplane/apiserver.go.
   pkg/client, pkg/event, pkg/reconcile, pkg/predicate, pkg/handler: from the
   packages of the same name.
+  pkg/source: from pkg/source/source.go, pkg/internal/source/kind.go and
+  pkg/internal/source/event_handler.go.
+  pkg/controller: from pkg/controller/controller.go and
+  pkg/internal/controller/controller.go.
 
 - kro v0.10.0, https://github.com/kubernetes-sigs/kro
   Copyright The Kubernetes Authors.
@@ -20,3 +24,5 @@ file names its upstream file and version in a header comment.
   Copyright The Crossplane Authors.
   pkg/cache: removing one watch's event handler from a shared informer, from
   internal/engine/source.go.
+  pkg/source, pkg/controller: stoppable sources and removing a watch from a
+  running controller, from internal/engine/source.go.

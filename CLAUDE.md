@@ -16,7 +16,12 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - Informers are metadata-only, one per GVR, reference-counted; the library ships no client.
   `pkg/cache`: `Acquire` adds a handler (starting the GVR's informer), `Release`
   removes it and stops the informer with its last watch; `ActiveInformers` lists
-  the running ones, for tests that check nothing leaks.
+  the running ones, for tests that check nothing leaks; `RESTMapper` maps GVKs.
+- `pkg/source`: `Kind`/`KindGVK`/`KindGVR` acquire a watch from the cache and are
+  `StoppableSource`s (`Stop` releases it). `pkg/controller`: `Watch` returns a
+  `WatchHandle`, `Unwatch` stops that source; `Start` stops every watch, then
+  drains the workers. Never call `Unwatch`/`Stop`/`Release` from an event handler
+  of the informer it may stop: stopping waits for that handler.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.
 - Go 1.27, k8s.io v0.37.
