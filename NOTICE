@@ -9,3 +9,5 @@ file names its upstream file and version in a header comment.
 - Kubernetes controller-runtime v0.25.3, https://github.com/kubernetes-sigs/controller-runtime
   Copyright The Kubernetes Authors.
   internal/testenv: kube-apiserver flags from pkg/internal/testing/controlplane/apiserver.go.
+  pkg/client, pkg/event, pkg/reconcile, pkg/predicate, pkg/handler: from the
+  packages of the same name.

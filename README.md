@@ -5,6 +5,14 @@ controller-runtime's API with controllers and watches started and stopped at run
 Module `github.com/runetes/dynamic-controller-runtime`, Apache-2.0 (see `LICENSE`
 and `NOTICE`). It does not depend on `sigs.k8s.io/controller-runtime`.
 
+## Packages
+
+`pkg/reconcile`, `pkg/event`, `pkg/predicate` and `pkg/handler` mirror their
+controller-runtime namesakes over `pkg/client.Object`, so they work on
+`*unstructured.Unstructured` and `*metav1.PartialObjectMetadata` objects.
+`handler.EnqueueRequestForOwnerGVK` enqueues owners known only by their GVK.
+Every difference from controller-runtime is listed in `docs/migration.md`.
+
 ## Development
 
 ```sh

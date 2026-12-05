@@ -10,9 +10,13 @@ GOTEST_FLAGS ?=
 
 .PHONY: test fmt-check vet check-deps envtest
 
+# The assets path is captured first so that a failing setup-envtest stops here
+# instead of running the tests with an empty KUBEBUILDER_ASSETS.
 test: fmt-check vet envtest
-	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use -i -p path --bin-dir $(LOCALBIN) $(ENVTEST_K8S_VERSION))" \
-		go test -race $(GOTEST_FLAGS) ./...
+	@assets="$$($(SETUP_ENVTEST) use -i -p path --bin-dir $(LOCALBIN) $(ENVTEST_K8S_VERSION))" || { echo "setup-envtest failed"; exit 1; }; \
+	if [ -z "$$assets" ]; then echo "setup-envtest printed no assets path"; exit 1; fi; \
+	echo "KUBEBUILDER_ASSETS=$$assets go test -race $(GOTEST_FLAGS) ./..."; \
+	KUBEBUILDER_ASSETS="$$assets" go test -race $(GOTEST_FLAGS) ./...
 
 fmt-check:
 	@files="$$(gofmt -l .)" || { echo "gofmt failed"; exit 1; }; \
