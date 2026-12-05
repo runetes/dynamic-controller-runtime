@@ -4,6 +4,7 @@ package controller_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -420,6 +421,84 @@ func TestStartFailsWhenASourceFailsToStart(t *testing.T) {
 	require.NoError(t, err)
 
 	require.ErrorIs(t, c.Start(t.Context()), boom)
+}
+
+// unsynced is a SyncingSource that syncs only when told to; until then its
+// WaitForSync fails with context.Canceled once the context the source
+// started with ends, as source.Kind's does when the Acquire it waits for is
+// cancelled.
+type unsynced struct {
+	ctxSource
+	synced chan struct{}
+	mu     sync.Mutex
+	ctx    context.Context
+}
+
+func newUnsynced() *unsynced {
+	return &unsynced{ctxSource: *newCtxSource(), synced: make(chan struct{})}
+}
+
+func (s *unsynced) Start(ctx context.Context, q workqueue.TypedRateLimitingInterface[reconcile.Request]) error {
+	s.mu.Lock()
+	s.ctx = ctx
+	s.mu.Unlock()
+	return s.ctxSource.Start(ctx, q)
+}
+
+func (s *unsynced) WaitForSync(context.Context) error {
+	s.mu.Lock()
+	ctx := s.ctx
+	s.mu.Unlock()
+	select {
+	case <-s.synced:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("wait for the informer to sync: %w", ctx.Err())
+	}
+}
+
+func TestAControllerStoppedWhileItsSourcesSyncReturnsNoError(t *testing.T) {
+	c := newController(t, controller.Options{Reconciler: script()})
+	src := newUnsynced()
+	_, err := c.Watch(src)
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- c.Start(ctx) }()
+	src.started(t)
+
+	cancel()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err, "a stop is not a failure to start")
+	case <-time.After(waitTimeout):
+		t.Fatal("Start did not return after its context ended")
+	}
+}
+
+func TestAWatchSyncingWhenTheControllerStopsIsKeptForTheNextStart(t *testing.T) {
+	c := newController(t, controller.Options{Reconciler: script()})
+	stop := run(t, c)
+	src := newUnsynced()
+	watched := make(chan error, 1)
+	go func() {
+		_, err := c.Watch(src)
+		watched <- err
+	}()
+	src.started(t)
+
+	require.NoError(t, stop())
+
+	select {
+	case err := <-watched:
+		require.NoError(t, err, "a stop is not a failure to watch")
+	case <-time.After(waitTimeout):
+		t.Fatal("Watch did not return after the controller stopped")
+	}
+	close(src.synced)
+	run(t, c)
+	src.started(t)
 }
 
 func TestWatchReturnsTheErrorOfASourceAddedWhileRunning(t *testing.T) {

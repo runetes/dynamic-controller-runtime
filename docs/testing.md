@@ -71,12 +71,38 @@ returns.
 
 ## Concurrency
 
+`pkg/builder/concurrency_envtest_test.go` churns one running manager for
+three seconds: twelve goroutines build controllers under five shared names
+(`For` one of ConfigMap, Secret, ServiceAccount, with or without an `Owns` and
+a `Watches`), add and remove `source.Kind` watches on the controllers built so
+far, and `StopController`, `StartController` and `RemoveController` those
+names, while four goroutines create, patch and delete objects of the three
+kinds. The only errors accepted are the ones the collisions cause: a name
+already taken or not held, an object already there or gone. The test logs how
+many calls of each kind succeeded and fails if one kind never did. The unit
+tests of `pkg/controller` and `pkg/manager` run the same calls on fake sources
+and runnables in about a second.
+
+`internal/concurrencytest` holds what they share: `Join` waits for the
+goroutines at most a deadline far below `-timeout` (60 seconds) and fails with
+every goroutine's stack, so a deadlock reports where it is stuck and
+`t.Cleanup` still stops the API server; `NoLeak` checks with `goleak`, for up
+to ten seconds, that every goroutine started since a baseline has returned.
+The envtest test takes its baseline after a warm-up controller opened the
+HTTP/2 connections to the API server, which the transport pools across tests;
+it ignores nothing else.
+
+The stress run is
+`go test -race -count=5 -cpu 1,2,4 -shuffle=on -timeout 5m -run 'Concurrent|Churned' ./pkg/builder/ ./pkg/controller/ ./pkg/manager/ ./pkg/cache/`
+(about 100 seconds); CI runs each test once in `make test`.
+
 | Item | Covered by | Gap |
 | --- | --- | --- |
-| Concurrent create/update/delete of controllers and watches under `-race` while objects churn | `pkg/cache:TestConcurrentAcquireAndReleaseLeaveNoInformer` (8 goroutines acquiring and releasing two GVRs on a fake client, no controllers, no object churn) | L9d |
-| No leaked informer afterwards | the same test (registry empty) | L9d: after the controller-level run |
-| No leaked goroutine afterwards | none: no goleak and no goroutine count anywhere | L9d |
-| No deadlock within `-timeout` | none beyond `go test`'s default timeout | L9d: an explicit `-timeout` run, `go test -race -count=5 -cpu 1,2,4 -shuffle=on -timeout 5m` |
+| Concurrent create/update/delete of controllers and watches under `-race` while objects churn | `pkg/builder:TestControllersAndWatchesChurnedConcurrentlyWhileObjectsChangeLeaveNoInformerNorGoroutine` (envtest, above); `pkg/controller:TestConcurrentWatchUnwatchStopStartAndRemoveOfControllersLeaveNoSourceRunning` (controllers on a manager, fake sources: no source runs once its `Unwatch` returned or starts again afterwards, none starts twice at once); `pkg/controller:TestConcurrentWatchAndUnwatchOnAControllerRestartedMeanwhileLeaveNoSourceRunning` (one controller restarted by two racing `Start` loops); `pkg/manager:TestConcurrentAddStopStartAndRemoveByNameNeverOverlapARunnableAndLeaveNoneRunning` (no runnable's `Start` overlaps its previous one); `pkg/cache:TestConcurrentAcquireAndReleaseLeaveNoInformer` (cache alone) | |
+| No leaked informer afterwards | the envtest test (`Cache.Informers()` empty once every name is removed); the `pkg/controller` tests (no source still running); `pkg/cache:TestConcurrentAcquireAndReleaseLeaveNoInformer` (registry empty) | |
+| No leaked goroutine afterwards | the envtest, `pkg/controller` and `pkg/manager` tests above (`concurrencytest.NoLeak`) | |
+| No deadlock within `-timeout` | the same tests (`concurrencytest.Join`, 60 seconds); the stress run above | |
+| The manager still works after the churn | the envtest test: a controller built afterwards reconciles a new ConfigMap, and no removed controller's reconciler is called again | |
 
 ## Informer inspection API
 

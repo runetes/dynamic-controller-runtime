@@ -53,6 +53,9 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - `docs/testing.md` maps runtime controller create/update/delete, per-GVK informer
   start/stop and concurrency to the tests asserting them; a test that closes a gap
   updates its row.
+- Concurrency tests wait through `internal/concurrencytest.Join` (a deadline that
+  dumps every goroutine) and end with `NoLeak` (goleak against a baseline); their
+  stress command is in `docs/testing.md`.
 - Flaky tests: `go test -race -count=N -cpu 1,2,4 -shuffle=on -timeout 5m -run <name> ./<pkg>`,
   never a CPU-burning loop.
 - CI: `.github/workflows/ci.yml`, on `push` to `main` and on `pull_request`.

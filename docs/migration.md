@@ -110,7 +110,9 @@ keeps that list equal to the port's actual diff.
   by another controller is an error.
 - `Watch` on a running controller returns once a `SyncingSource` has synced (or
   with its error, after `CacheSyncTimeout`), where upstream returns as soon as the
-  source started.
+  source started. A controller stopped before a source synced is no error, for
+  `Start` (and so `StopController`) as for `Watch`, which then holds the source
+  for the next `Start`; upstream's `Start` may return the cancelled sync's error.
 - When its context ends, `Start` stops every watch, releasing their informers,
   before waiting for the workers. Upstream leaves its sources' event handlers on
   the shared informers.

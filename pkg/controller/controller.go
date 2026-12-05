@@ -120,7 +120,8 @@ type TypedController[request comparable] interface {
 	// On a controller that is not running the source is held until the next
 	// Start. On a running controller the source starts at once, and Watch
 	// returns once a SyncingSource has synced, or with its error (and
-	// nothing left watching).
+	// nothing left watching). A controller that stops before the source
+	// synced is no error: the source is held until the next Start.
 	Watch(src source.TypedSource[request]) (WatchHandle, error)
 
 	// Unwatch stops the watch h: it ends the context its source was started
@@ -135,7 +136,8 @@ type TypedController[request comparable] interface {
 	Unwatch(h WatchHandle) error
 
 	// Start starts the controller. Start blocks until the context is closed
-	// or a source fails to start. Once the context is closed it stops every
+	// or a source fails to start; a source still syncing when the context
+	// closes has not failed. Once the context is closed it stops every
 	// watch, waits for in-flight reconciles to finish and returns. Once
 	// Start returned, the controller can start again: it starts every source
 	// still watched again, with a new queue, so each source must support
@@ -473,7 +475,8 @@ func (c *typedController[request]) startWatches(pending map[*watch[request]]cont
 
 // startWatch starts w's source with ctx for run gen and waits for a
 // SyncingSource to sync. A source stopped before it started, or already handed
-// to a later run (a Watch that raced a restart), is not started.
+// to a later run (a Watch that raced a restart), is not started. A sync that
+// fails once ctx ended is no error: the controller is stopping.
 func (c *typedController[request]) startWatch(ctx context.Context, w *watch[request], queue workqueue.TypedRateLimitingInterface[request], gen uint64) error {
 	log := c.logConstructor(nil).WithValues("source", sourceName(w.src))
 	w.mu.Lock()
@@ -496,6 +499,12 @@ func (c *typedController[request]) startWatch(ctx context.Context, w *watch[requ
 	syncCtx, cancel := context.WithTimeout(ctx, c.cacheSyncTimeout)
 	defer cancel()
 	if err := syncing.WaitForSync(syncCtx); err != nil {
+		if ctx.Err() != nil {
+			// The controller stopped while the source synced: the stop
+			// ended the sync, nothing failed, and the watch is kept for
+			// the next Start.
+			return nil
+		}
 		err = fmt.Errorf("failed to wait for %s caches to sync %s: %w", c.name, sourceName(w.src), err)
 		log.Error(err, "Could not wait for Cache to sync")
 		return err
