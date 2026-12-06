@@ -28,8 +28,8 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
-	log "k8s.io/klog/v2"
 
+	"github.com/runetes/dynamic-controller-runtime/pkg/log"
 	"github.com/runetes/dynamic-controller-runtime/pkg/reconcile"
 )
 

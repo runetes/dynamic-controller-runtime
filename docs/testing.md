@@ -79,9 +79,11 @@ far, and `StopController`, `StartController` and `RemoveController` those
 names, while four goroutines create, patch and delete objects of the three
 kinds. The only errors accepted are the ones the collisions cause: a name
 already taken or not held, an object already there or gone. The test logs how
-many calls of each kind succeeded and fails if one kind never did. The unit
-tests of `pkg/controller` and `pkg/manager` run the same calls on fake sources
-and runnables in about a second.
+many calls of each kind succeeded and fails if one kind never did, or if one of
+the three kinds never had an informer during the churn. The unit tests of
+`pkg/controller` and `pkg/manager` run the same calls on fake sources and
+runnables in about a second, and fail if a kind of call (creating or adding,
+and each by-name call) never succeeded.
 
 `internal/concurrencytest` holds what they share: `Join` waits for the
 goroutines at most a deadline far below `-timeout` (60 seconds) and fails with

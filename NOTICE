@@ -20,6 +20,10 @@ file names its upstream file and version in a header comment.
   pkg/leaderelection/leader_election.go.
   pkg/builder: from pkg/builder/controller.go, pkg/builder/options.go and
   pkg/client/apiutil/apimachinery.go.
+  pkg/client/config: from pkg/client/config/config.go and doc.go.
+  pkg/log: from pkg/log/log.go, pkg/log/deleg.go and pkg/log/null.go.
+  pkg/manager/signals: from pkg/manager/signals/signal.go, signal_posix.go,
+  signal_windows.go and doc.go.
   pkg/metrics, pkg/internal/controller/metrics, pkg/internal/metrics: from
   pkg/metrics/registry.go, pkg/metrics/workqueue.go,
   pkg/internal/controller/metrics/metrics.go and pkg/internal/metrics/workqueue.go.

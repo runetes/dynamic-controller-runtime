@@ -30,6 +30,7 @@ import (
 
 	"github.com/runetes/dynamic-controller-runtime/internal/concurrencytest"
 	"github.com/runetes/dynamic-controller-runtime/pkg/builder"
+	"github.com/runetes/dynamic-controller-runtime/pkg/cache"
 	"github.com/runetes/dynamic-controller-runtime/pkg/controller"
 	"github.com/runetes/dynamic-controller-runtime/pkg/handler"
 	"github.com/runetes/dynamic-controller-runtime/pkg/manager"
@@ -122,6 +123,28 @@ type churnOps struct {
 func (o *churnOps) String() string {
 	return fmt.Sprintf("builds=%d watches=%d unwatches=%d stops=%d starts=%d removes=%d writes=%d",
 		o.builds.Load(), o.watches.Load(), o.unwatches.Load(), o.stops.Load(), o.starts.Load(), o.removes.Load(), o.writes.Load())
+}
+
+// seenInformers records every resource the cache had an informer for while
+// the churn ran, so that the test shows each churned kind was watched.
+type seenInformers struct {
+	mu   sync.Mutex
+	gvrs map[schema.GroupVersionResource]bool
+}
+
+func (s *seenInformers) record(c cache.Cache) {
+	infos := c.Informers()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, info := range infos {
+		s.gvrs[info.GVR] = true
+	}
+}
+
+func (s *seenInformers) saw(gvr schema.GroupVersionResource) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.gvrs[gvr]
 }
 
 // isUnknownName reports the error of a by-name call on a name the manager
@@ -242,6 +265,7 @@ func TestControllersAndWatchesChurnedConcurrentlyWhileObjectsChangeLeaveNoInform
 	names := []string{"churn-a", "churn-b", "churn-c", "churn-d", "churn-e"}
 	built := &builtControllers{handles: map[controller.Controller][]controller.WatchHandle{}}
 	ops := &churnOps{}
+	seen := &seenInformers{gvrs: map[schema.GroupVersionResource]bool{}}
 	ctx, cancel := context.WithTimeout(t.Context(), churnFor)
 	defer cancel()
 	var wg sync.WaitGroup
@@ -259,6 +283,7 @@ func TestControllersAndWatchesChurnedConcurrentlyWhileObjectsChangeLeaveNoInform
 			rnd := rand.New(rand.NewPCG(uint64(g), 11))
 			for ctx.Err() == nil {
 				churnController(t, m, names[rnd.IntN(len(names))], built, counts, rnd, ops)
+				seen.record(c)
 				pause(rnd)
 			}
 		})
@@ -277,6 +302,9 @@ func TestControllersAndWatchesChurnedConcurrentlyWhileObjectsChangeLeaveNoInform
 	removed := counts.snapshot()
 	for _, n := range []int32{ops.builds.Load(), ops.watches.Load(), ops.unwatches.Load(), ops.stops.Load(), ops.starts.Load(), ops.removes.Load(), ops.writes.Load()} {
 		assert.Positive(t, n, "a kind of change never happened: %s", ops)
+	}
+	for _, gvk := range churnedKinds {
+		assert.True(t, seen.saw(resourceOf[gvk]), "the churn never had an informer for %s", gvk.Kind)
 	}
 	churned := 0
 	for _, name := range names {

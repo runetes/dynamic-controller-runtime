@@ -14,8 +14,11 @@ package portdiff
 import (
 	"bufio"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Change is one line the port removed from ('-') or added to ('+') the
@@ -93,12 +96,11 @@ func code(src string) []string {
 }
 
 // headerEnd returns the index of the first trimmed line after the file
-// header, decided line by line: blank lines; a block comment whose text starts
-// with "Copyright" (a license block, skipped whole); a // line starting
-// "Copyright"; and an attribution, a // sentence starting "Ported from" or
-// "Adapted from", up to the // line ending in a period. The first other line,
-// such as a package doc comment or a //go:build line, ends the header and is
-// code.
+// header, decided line by line: blank lines; a block comment whose text is a
+// copyright notice (a license block, skipped whole); a // copyright notice
+// line; and an attribution, a // sentence starting "Ported from" or "Adapted
+// from" (see sentenceEnd). The first other line, such as a package doc
+// comment or a //go:build line, ends the header and is code.
 func headerEnd(lines []string) int {
 	i := 0
 	for i < len(lines) {
@@ -106,9 +108,9 @@ func headerEnd(lines []string) int {
 		switch {
 		case line == "":
 			i++
-		case strings.HasPrefix(line, "/*") && strings.HasPrefix(blockText(lines, i), "Copyright"):
+		case strings.HasPrefix(line, "/*") && isCopyrightNotice(blockText(lines, i)):
 			i = blockEnd(lines, i)
-		case strings.HasPrefix(line, "//") && strings.HasPrefix(lineText(line), "Copyright"):
+		case strings.HasPrefix(line, "//") && isCopyrightNotice(lineText(line)):
 			i++
 		case strings.HasPrefix(line, "//") && isAttribution(lineText(line)):
 			i = sentenceEnd(lines, i)
@@ -125,6 +127,13 @@ func lineText(line string) string { return strings.TrimSpace(strings.TrimPrefix(
 func isAttribution(text string) bool {
 	return strings.HasPrefix(text, "Ported from") || strings.HasPrefix(text, "Adapted from")
 }
+
+// copyrightNotice matches "Copyright 2018 ...", "Copyright (c) 2018 ..." and
+// "Copyright © 2018 ...", so that a comment merely starting with the word,
+// such as a package doc, is code.
+var copyrightNotice = regexp.MustCompile(`^Copyright\s+(\([cC]\)\s*|©\s*)?\d{4}`)
+
+func isCopyrightNotice(text string) bool { return copyrightNotice.MatchString(text) }
 
 // blockText returns the first text of the block comment opening at lines[i]:
 // after "/*" on that line, or else on the next line.
@@ -149,17 +158,29 @@ func blockEnd(lines []string, i int) int {
 	return len(lines)
 }
 
-// sentenceEnd returns the index after the // line, from lines[i] on, that
-// ends in a period, or after the last // line of the run when none does.
+// sentenceEnd returns the index after the attribution starting at lines[i]:
+// after its first line ending in a period, where every line after the first
+// continues the sentence (a // comment whose text does not start with an
+// upper-case letter, nor a //go: style directive). An attribution with no
+// such period is its first line alone, so that the lines after it are code
+// rather than silently skipped.
 func sentenceEnd(lines []string, i int) int {
-	j := i
-	for j < len(lines) && strings.HasPrefix(lines[j], "//") {
+	for j := i; j < len(lines) && (j == i || continuesSentence(lines[j])); j++ {
 		if strings.HasSuffix(lines[j], ".") {
 			return j + 1
 		}
-		j++
 	}
-	return j
+	return i + 1
+}
+
+// continuesSentence reports whether line is a // comment that can continue
+// the sentence of the line before it.
+func continuesSentence(line string) bool {
+	if !strings.HasPrefix(line, "// ") {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(lineText(line))
+	return !unicode.IsUpper(first)
 }
 
 // Listed returns, per file name, the changes listed in guide's "diff <file>"

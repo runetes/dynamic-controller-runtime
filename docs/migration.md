@@ -226,6 +226,45 @@ than reading objects.
   `func(crclient.Object) bool` does not convert to `func(client.Object) bool`, so
   change the import in predicate and map functions too.
 
+## client/config
+
+- `GetConfig`, `GetConfigWithContext`, `GetConfigOrDie`, `RegisterFlags` and
+  `KubeconfigFlagName` are upstream's, with its precedence (`--kubeconfig`, then
+  `$KUBECONFIG`, then the in-cluster config, then `~/.kube/config`) and its
+  `QPS = -1` when the loaded config sets none. As upstream, `init` registers
+  `--kubeconfig` on `flag.CommandLine` unless a flag of that name exists.
+- A program that also imports controller-runtime's `config` gets one
+  `--kubeconfig` flag: the package whose `init` runs second reads the flag's
+  value at that time (empty) and so ignores `--kubeconfig`. Call that package's
+  `RegisterFlags(flag.CommandLine)` again after `flag.Parse` to give both the
+  value.
+- Errors are logged through this library's `log.Log`, under the names
+  `dynamic-controller-runtime/client/config` (upstream: `controller-runtime/...`
+  through its own `log.Log`). Without a `log.SetLogger`, `GetConfigOrDie` exits 1
+  silently, as upstream.
+
+## log
+
+- `Log`, `SetLogger`, `FromContext`, `IntoContext` and `NullLogSink` are
+  upstream's: `Log` hands out promises until the first `SetLogger` fulfils them,
+  later calls change nothing, and after 30 seconds without one it prints a
+  warning (prefixed `[dynamic-controller-runtime]`) and discards. `log/zap` and
+  `KubeAPIWarningLogger` are absent: use `github.com/go-logr/zapr` for zap.
+- `Log` is not controller-runtime's `log.Log`: a program using both libraries
+  calls both `SetLogger`. The library's controllers, handlers and manager log
+  through klog (`klog.Background()` and the `Logger` options), not `Log`; only
+  `pkg/client/config` uses `Log`. `FromContext(ctx)` in a `Reconcile` returns
+  the controller's logger, which the controller stores with `klog.NewContext`,
+  the same logr context key.
+
+## manager/signals
+
+- `SetupSignalHandler` is upstream's: the returned context ends on the first
+  SIGINT or SIGTERM (SIGINT only on Windows), a second one exits the process
+  with code 1, and a second call panics. Its once-only guard is its own: calling
+  controller-runtime's `SetupSignalHandler` as well does not panic, but then
+  either package's second-signal exit applies.
+
 ## reconcile
 
 - `Result.Priority` is absent: there is no priority queue.
@@ -274,38 +313,23 @@ blank lines aside). `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays`, run by
 `make test` in CI, fails when a fence below misses a changed line or lists one the
 port no longer changes, and prints the fence it expects.
 
-The library has no `ctrl` root package, `config`, `log`, `log/zap` or `signals`
-package: client-go's kubeconfig loader, klog and `signal.NotifyContext` take
-their place, so the lines that call them change. `pkg/builder` is imported
-directly, and `controller.go` imports klog under the name `log`, so its
-`log.FromContext(ctx)` line stays as upstream wrote it.
+The library has no `ctrl` root package and no `log/zap` package. Upstream's
+`ctrl.Log` and `ctrl.SetLogger` are `log.Log` and `log.SetLogger`, so the port
+imports `pkg/log` under the name `ctrl`; `pkg/client/config`,
+`pkg/manager/signals` and, in `controller.go`, `pkg/log` keep upstream's names,
+so `config.GetConfigOrDie()`, `signals.SetupSignalHandler()` and
+`log.FromContext(ctx)` stay as upstream wrote them. `pkg/builder` is imported
+directly.
 
 ### main.go
 
-Logging: klog logs to stderr without a sink, and its `Background()` logger
-replaces `ctrl.Log`. Install a sink with `klog.SetLogger` to keep zap.
+Logging: without zap, klog's `Background()` logger, which writes to stderr,
+is the sink. Pass a `zapr.NewLogger(...)` (`github.com/go-logr/zapr`), or any
+other `logr.Logger`, to keep zap.
 
 ```diff main.go
 -ctrl.SetLogger(zap.New())
--entryLog := ctrl.Log.WithName("entrypoint")
-+entryLog := klog.Background().WithName("entrypoint")
-```
-
-The rest config: `config.GetConfigOrDie()` becomes client-go's deferred loader,
-which reads `$KUBECONFIG` or `~/.kube/config` and falls back to the in-cluster
-config when neither exists. Upstream also reads a `--kubeconfig` flag,
-prefers the in-cluster config to `~/.kube/config` when `$KUBECONFIG` is unset,
-and turns client-go's client-side rate limit off (`QPS = -1`). A loading error is
-handled like the manager's instead of panicking.
-
-```diff main.go
--mgr, err := manager.New(config.GetConfigOrDie(), manager.Options{})
-+config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
-+if err != nil {
-+entryLog.Error(err, "unable to load the kubeconfig")
-+os.Exit(1)
-+}
-+mgr, err := manager.New(config, manager.Options{})
++ctrl.SetLogger(klog.Background())
 ```
 
 The builder: `ctrl.NewControllerManagedBy` is `builder.ControllerManagedBy`,
@@ -359,17 +383,6 @@ controller-runtime manager if you need them.
 -entryLog.Error(err, "unable to create webhook", "webhook", "Pod")
 -os.Exit(1)
 -}
-```
-
-The signal handler: `signal.NotifyContext` ends the manager's context on SIGINT
-or SIGTERM. Upstream's `signals.SetupSignalHandler` also exits on a second
-signal; here a second signal is ignored until `Start` returns.
-
-```diff main.go
--if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
-+ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-+defer stop()
-+if err := mgr.Start(ctx); err != nil {
 ```
 
 ### controller.go

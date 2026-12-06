@@ -36,7 +36,12 @@ and stop at runtime (kro-style reference-counted metadata informers).
   on metadata objects; `Build` adds the controller to the manager last, so a
   failed `Build` leaves the name free. `pkg/metrics.Registry` holds
   controller-runtime's `controller_runtime_*` and `workqueue_*` series, registered
-  once per process (restarts reuse them); there is no metrics server. Never call `Unwatch`/`Stop`/`Release` from an event handler
+  once per process (restarts reuse them); there is no metrics server.
+  `pkg/client/config` (`GetConfigOrDie`), `pkg/log` (`Log`, `SetLogger`,
+  `FromContext`) and `pkg/manager/signals` (`SetupSignalHandler`) are upstream's
+  code; only `pkg/client/config` logs through `pkg/log`, the rest through klog.
+  A test of code that calls `SetupSignalHandler` (once per process, exits on a
+  second signal) runs it in a child process, as `examples/builtins` does. Never call `Unwatch`/`Stop`/`Release` from an event handler
   of the informer it may stop: stopping waits for that handler.
 - Code adapted from controller-runtime, kro or crossplane (all Apache-2.0) keeps a
   header comment naming the upstream file and version, and `NOTICE` lists it.

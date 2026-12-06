@@ -17,7 +17,9 @@ controller-runtime namesakes over `pkg/client.Object`, so they work on
 restarts each one by name (`StartController`, `StopController`,
 `RemoveController`). `pkg/builder` builds such a controller with
 `ControllerManagedBy(mgr).For(...).Owns(...).Complete(r)`, `For` and `Owns`
-taking an object or a `schema.GroupVersionKind`. Every difference from controller-runtime is listed in `docs/migration.md`.
+taking an object or a `schema.GroupVersionKind`. `pkg/client/config`, `pkg/log`
+and `pkg/manager/signals` are controller-runtime's `GetConfigOrDie`, `Log`/
+`SetLogger`/`FromContext` and `SetupSignalHandler`. Every difference from controller-runtime is listed in `docs/migration.md`.
 
 `examples/builtins` is controller-runtime's ReplicaSet example ported to this
 library; `docs/migration.md` lists each line the port changes beyond its imports,

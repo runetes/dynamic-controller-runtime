@@ -50,6 +50,9 @@ func TestConcurrentAddStopStartAndRemoveByNameNeverOverlapARunnableAndLeaveNoneR
 	var running atomic.Int32
 	names := []string{"r0", "r1", "r2", "r3"}
 	unknown := func(err error) bool { return err != nil && strings.Contains(err.Error(), "no controller named") }
+	// The successful calls of each kind, so that the test shows the churn
+	// made every call.
+	var adds, stops, starts, removes atomic.Int32
 
 	var wg sync.WaitGroup
 	for g := range 12 {
@@ -64,24 +67,29 @@ func TestConcurrentAddStopStartAndRemoveByNameNeverOverlapARunnableAndLeaveNoneR
 				case 0:
 					if err := m.Add(exclusiveRunnable(name, &running)); err != nil {
 						assert.ErrorContains(t, err, "already exists")
+					} else {
+						adds.Add(1)
 					}
 				case 1:
-					if err := m.StopController(name); !unknown(err) {
-						assert.NoError(t, err, "StopController")
+					if err := m.StopController(name); !unknown(err) && assert.NoError(t, err, "StopController") {
+						stops.Add(1)
 					}
 				case 2:
-					if err := m.StartController(name); !unknown(err) {
-						assert.NoError(t, err, "StartController")
+					if err := m.StartController(name); !unknown(err) && assert.NoError(t, err, "StartController") {
+						starts.Add(1)
 					}
 				case 3:
-					if err := m.RemoveController(name); !unknown(err) {
-						assert.NoError(t, err, "RemoveController")
+					if err := m.RemoveController(name); !unknown(err) && assert.NoError(t, err, "RemoveController") {
+						removes.Add(1)
 					}
 				}
 			}
 		})
 	}
 	concurrencytest.Join(t, &wg, time.Minute)
+	for call, n := range map[string]int32{"Add": adds.Load(), "StopController": stops.Load(), "StartController": starts.Load(), "RemoveController": removes.Load()} {
+		assert.Positive(t, n, "%s never succeeded", call)
+	}
 
 	for _, name := range names {
 		if err := m.RemoveController(name); !unknown(err) {

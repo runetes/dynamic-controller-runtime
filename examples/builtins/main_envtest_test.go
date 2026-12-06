@@ -1,18 +1,20 @@
-// syscall.Kill and SIGINT delivery to the own process need a unix system.
+// Stopping main with SIGINT needs a unix system.
 
 //go:build unix
 
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
-	"os/signal"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -40,41 +42,46 @@ func writeKubeconfig(t *testing.T, cfg *rest.Config) {
 	t.Setenv(clientcmd.RecommendedConfigPathEnvVar, path)
 }
 
-// interruptInterval is how often runMain's cleanup sends SIGINT until main
-// returns.
-const interruptInterval = 100 * time.Millisecond
+// runMainEnv makes the test binary run main instead of the tests.
+const runMainEnv = "BUILTINS_RUN_MAIN"
 
-// runMain runs main until the test ends, then stops it with the SIGINT it
-// waits for, before the API server stops. A failure inside main exits the
-// test binary, as it exits the command.
+func TestMain(m *testing.M) {
+	if os.Getenv(runMainEnv) != "" {
+		main()
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// runMain runs main, in the test binary re-run as a child process because
+// signals.SetupSignalHandler is once per process and exits it on a second
+// signal, until the test ends. It then stops main with one SIGINT, before
+// the API server stops, and expects it to return. A test that failed may
+// end before main listens, so the child is then killed instead.
 func runMain(t *testing.T) {
 	t.Helper()
-	// Registered first, so that a SIGINT sent before main listens cannot kill
-	// the test binary.
-	interrupted := make(chan os.Signal, 1)
-	signal.Notify(interrupted, os.Interrupt)
-	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		main()
-	}()
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	cmd.Env = append(os.Environ(), runMainEnv+"=1")
+	var output bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &output, &output
+	require.NoError(t, cmd.Start())
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
 	t.Cleanup(func() {
-		defer signal.Stop(interrupted)
-		// main may not listen yet when the test ends early, and would miss a
-		// single SIGINT: send one until main returns.
-		ticker := time.NewTicker(interruptInterval)
-		defer ticker.Stop()
-		deadline := time.After(waitTimeout)
-		for {
-			require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
-			select {
-			case <-returned:
-				return
-			case <-deadline:
-				t.Error("main did not return after SIGINT")
-				return
-			case <-ticker.C:
-			}
+		if t.Failed() {
+			_ = cmd.Process.Kill()
+			<-exited
+			t.Logf("main's output:\n%s", output.String())
+			return
+		}
+		require.NoError(t, cmd.Process.Signal(syscall.SIGINT))
+		select {
+		case err := <-exited:
+			assert.NoError(t, err, "main's output:\n%s", output.String())
+		case <-time.After(waitTimeout):
+			_ = cmd.Process.Kill()
+			<-exited
+			t.Errorf("main did not return after SIGINT; its output:\n%s", output.String())
 		}
 	})
 }

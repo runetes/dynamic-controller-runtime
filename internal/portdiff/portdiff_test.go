@@ -58,6 +58,34 @@ func TestDiffReportsAPackageDocDirectlyAfterTheAttribution(t *testing.T) {
 	assert.Equal(t, changes("-// Package main runs the example.", "+// Package main runs the port."), portdiff.Diff(upstream, port))
 }
 
+func TestDiffReportsAPackageDocAfterAnAttributionWithNoFinalPeriod(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Package main runs the example.\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Ported from upstream main.go\n// Package main runs the port.\npackage main\n"
+
+	assert.Equal(t, changes("-// Package main runs the example.", "+// Package main runs the port."), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsTheLinesAfterTheFirstOfAnAttributionWithNoPeriod(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Ported from upstream main.go\n// with every line changed\n\npackage main\n"
+
+	assert.Equal(t, changes("+// with every line changed"), portdiff.Diff(upstream, port))
+}
+
+func TestDiffReportsAChangedPackageDocWhoseFirstLineStartsWithCopyright(t *testing.T) {
+	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Copyright notices are printed by\n// this command.\npackage main\n"
+	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Copyright notices are written by\n// this command.\npackage main\n"
+
+	assert.Equal(t, changes("-// Copyright notices are printed by", "+// Copyright notices are written by"), portdiff.Diff(upstream, port))
+}
+
+func TestDiffIgnoresCopyrightLinesWithASymbol(t *testing.T) {
+	upstream := "// Copyright (c) 2018 The Kubernetes Authors.\n\npackage main\n"
+	port := "// Copyright © 2018 The Kubernetes Authors.\n// Copyright 2026 The runetes authors.\n\npackage main\n"
+
+	assert.Empty(t, portdiff.Diff(upstream, port))
+}
+
 func TestDiffReportsAPackageDocThatMentionsCopyright(t *testing.T) {
 	upstream := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\npackage main\n"
 	port := "/*\nCopyright 2018 The Kubernetes Authors.\n*/\n\n// Package main prints a\n// Copyright notice.\npackage main\n"

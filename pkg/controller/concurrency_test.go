@@ -222,6 +222,9 @@ func TestConcurrentWatchUnwatchStopStartAndRemoveOfControllersLeaveNoSourceRunni
 	var reconciles atomic.Int64
 	names := []string{"c0", "c1", "c2", "c3"}
 	live := newLiveControllers()
+	// The successful calls of each kind, so that the test shows the churn
+	// made every call.
+	var news, stops, starts, removes atomic.Int32
 
 	var wg sync.WaitGroup
 	for g := range 12 {
@@ -237,6 +240,7 @@ func TestConcurrentWatchUnwatchStopStartAndRemoveOfControllersLeaveNoSourceRunni
 						assert.ErrorContains(t, err, "already exists")
 						continue
 					}
+					news.Add(1)
 					live.add(c)
 				case 1:
 					if c := live.pick(rnd); c != nil {
@@ -247,22 +251,25 @@ func TestConcurrentWatchUnwatchStopStartAndRemoveOfControllersLeaveNoSourceRunni
 						live.unwatchOne(t, c, rnd)
 					}
 				case 3:
-					if err := m.StopController(name); !isUnknownName(err) {
-						assert.NoError(t, err, "StopController")
+					if err := m.StopController(name); !isUnknownName(err) && assert.NoError(t, err, "StopController") {
+						stops.Add(1)
 					}
 				case 4:
-					if err := m.StartController(name); !isUnknownName(err) {
-						assert.NoError(t, err, "StartController")
+					if err := m.StartController(name); !isUnknownName(err) && assert.NoError(t, err, "StartController") {
+						starts.Add(1)
 					}
 				case 5:
-					if err := m.RemoveController(name); !isUnknownName(err) {
-						assert.NoError(t, err, "RemoveController")
+					if err := m.RemoveController(name); !isUnknownName(err) && assert.NoError(t, err, "RemoveController") {
+						removes.Add(1)
 					}
 				}
 			}
 		})
 	}
 	concurrencytest.Join(t, &wg, churnDeadline)
+	for call, n := range map[string]int32{"controller.New": news.Load(), "StopController": stops.Load(), "StartController": starts.Load(), "RemoveController": removes.Load()} {
+		assert.Positive(t, n, "%s never succeeded", call)
+	}
 
 	for _, name := range names {
 		if err := m.RemoveController(name); !isUnknownName(err) {

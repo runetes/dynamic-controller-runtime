@@ -22,35 +22,30 @@ limitations under the License.
 package main
 
 import (
-	"context"
 	"os"
-	"os/signal"
-	"syscall"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
 	_ "k8s.io/client-go/plugin/pkg/client/auth/gcp"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
 
 	"github.com/runetes/dynamic-controller-runtime/pkg/builder"
+	"github.com/runetes/dynamic-controller-runtime/pkg/client/config"
 	"github.com/runetes/dynamic-controller-runtime/pkg/handler"
+	ctrl "github.com/runetes/dynamic-controller-runtime/pkg/log"
 	"github.com/runetes/dynamic-controller-runtime/pkg/manager"
+	"github.com/runetes/dynamic-controller-runtime/pkg/manager/signals"
 	"github.com/runetes/dynamic-controller-runtime/pkg/source"
 )
 
 func main() {
-	entryLog := klog.Background().WithName("entrypoint")
+	ctrl.SetLogger(klog.Background())
+	entryLog := ctrl.Log.WithName("entrypoint")
 
 	// Setup a Manager
 	entryLog.Info("setting up manager")
-	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
-	if err != nil {
-		entryLog.Error(err, "unable to load the kubeconfig")
-		os.Exit(1)
-	}
-	mgr, err := manager.New(config, manager.Options{})
+	mgr, err := manager.New(config.GetConfigOrDie(), manager.Options{})
 	if err != nil {
 		entryLog.Error(err, "unable to set up overall controller manager")
 		os.Exit(1)
@@ -73,9 +68,7 @@ func main() {
 	}
 
 	entryLog.Info("starting manager")
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := mgr.Start(ctx); err != nil {
+	if err := mgr.Start(signals.SetupSignalHandler()); err != nil {
 		entryLog.Error(err, "unable to run manager")
 		os.Exit(1)
 	}
