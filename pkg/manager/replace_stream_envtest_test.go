@@ -41,15 +41,22 @@ type seen struct{ tag, version string }
 // the last observation of every object whichever controller made it.
 type lastSeen struct {
 	cluster cluster
-	mu      sync.Mutex
-	last    map[string]seen
+	// delay slows every reconcile down, so that the controller's queue holds
+	// a backlog when it is replaced: what only that queue knows (a deletion
+	// the replacement never replays) is lost unless the swap carries it over.
+	delay time.Duration
+	mu    sync.Mutex
+	last  map[string]seen
 }
 
-func newLastSeen(c cluster) *lastSeen { return &lastSeen{cluster: c, last: map[string]seen{}} }
+func newLastSeen(c cluster, delay time.Duration) *lastSeen {
+	return &lastSeen{cluster: c, delay: delay, last: map[string]seen{}}
+}
 
 // reconciler returns a reconciler recording its observations under tag.
 func (l *lastSeen) reconciler(tag string) reconcile.Reconciler {
 	return reconcile.Func(func(ctx context.Context, req reconcile.Request) (reconcile.Result, error) {
+		time.Sleep(l.delay)
 		version := deleted
 		obj, err := l.cluster.client.Resource(configMaps).Namespace(req.Namespace).Get(ctx, req.Name, metav1.GetOptions{})
 		switch {
@@ -169,7 +176,7 @@ func TestEveryObjectCreatedUpdatedAndDeletedWhileControllersAreReplacedIsSeenInI
 			k8s := startCluster(t)
 			m, err := manager.New(k8s.cfg, manager.Options{})
 			require.NoError(t, err)
-			observed := newLastSeen(k8s)
+			observed := newLastSeen(k8s, 40*time.Millisecond)
 			old, err := controller.New("swapped", m, controller.Options{Reconciler: observed.reconciler("old")})
 			require.NoError(t, err)
 			_, err = old.Watch(source.KindGVK(m.GetCache(), configMapGVK, &handler.EnqueueRequestForObject{}))
@@ -190,8 +197,20 @@ func TestEveryObjectCreatedUpdatedAndDeletedWhileControllersAreReplacedIsSeenInI
 
 			// Swap while the stream flows, twice, the second time after the
 			// first replacement has served.
-			for _, tag := range []string{"new1", "new2"} {
+			// Each swap is preceded by a deletion, which the slow reconciler
+			// leaves queued behind the stream's updates when the swap starts:
+			// the replacement does not replay a deleted object, so only the
+			// requests the swap carries over reach it.
+			victims := []string{"victim-1", "victim-2"}
+			for _, v := range victims {
+				k8s.createConfigMap(t, v)
+				s.record(v, "created")
+			}
+			for i, tag := range []string{"new1", "new2"} {
 				time.Sleep(200 * time.Millisecond)
+				require.NoError(t, k8s.client.Resource(configMaps).Namespace(metav1.NamespaceDefault).
+					Delete(t.Context(), victims[i], metav1.DeleteOptions{}))
+				s.record(victims[i], deleted)
 				require.NoError(t, m.ReplaceController("swapped",
 					unmanaged(t, m, "swapped", controller.Options{Reconciler: observed.reconciler(tag)}, configMapGVK),
 					manager.WithReconcileAll(reconcileAll)))
@@ -216,7 +235,7 @@ func TestEveryObjectCreatedUpdatedAndDeletedWhileControllersAreReplacedIsSeenInI
 					deletions++
 				}
 			}
-			assert.Equal(t, len(s.names)/3, deletions, "the stream deletes every third object")
+			assert.Equal(t, len(s.names)/3+len(victims), deletions, "the stream deletes every third object, and each swap one more")
 
 			// The swaps settled: a fresh update of each survivor reaches the
 			// last controller.
