@@ -232,33 +232,61 @@ func (blder *TypedBuilder[request]) Complete(r reconcile.TypedReconciler[request
 // created. The controller is added to the manager once every watch is in
 // place, so a failed Build leaves no controller behind and its name free.
 func (blder *TypedBuilder[request]) Build(r reconcile.TypedReconciler[request]) (controller.TypedController[request], error) {
-	if isNil(r) {
-		return nil, fmt.Errorf("must provide a non-nil Reconciler")
-	}
-	if blder.mgr == nil {
-		return nil, fmt.Errorf("must provide a non-nil Manager")
-	}
-	if blder.forInput.err != nil {
-		return nil, blder.forInput.err
-	}
-
-	srcs, err := blder.doWatch()
-	if err != nil {
+	if err := blder.prepare(r); err != nil {
 		return nil, err
-	}
-
-	if err := blder.doController(r); err != nil {
-		return nil, err
-	}
-	for _, src := range srcs {
-		if _, err := blder.ctrl.Watch(src); err != nil {
-			return nil, err
-		}
 	}
 	if err := blder.mgr.Add(blder.ctrl); err != nil {
 		return nil, err
 	}
 	return blder.ctrl, nil
+}
+
+// Replace builds the controller like Build, as an alternative to Complete and
+// Build, and swaps it for the running controller of the same name
+// (Manager.ReplaceController): the name is never free in between, and the
+// old controller keeps running when Replace fails. The name is that of Named
+// or the lowercase kind of For, and a controller of that name must exist.
+// opts are the manager's ReplaceOptions, such as manager.WithReconcileAll.
+//
+// Never call Replace from the Reconcile of the controller it replaces:
+// stopping that controller waits for the reconcile to return.
+func (blder *TypedBuilder[request]) Replace(r reconcile.TypedReconciler[request], opts ...manager.ReplaceOption) error {
+	if err := blder.prepare(r); err != nil {
+		return err
+	}
+	named, ok := blder.ctrl.(manager.NamedRunnable)
+	if !ok {
+		return fmt.Errorf("%T is not a manager.NamedRunnable", blder.ctrl)
+	}
+	return blder.mgr.ReplaceController(named.Name(), named, opts...)
+}
+
+// prepare builds blder.ctrl with every watch set, not yet known to the manager.
+func (blder *TypedBuilder[request]) prepare(r reconcile.TypedReconciler[request]) error {
+	if isNil(r) {
+		return fmt.Errorf("must provide a non-nil Reconciler")
+	}
+	if blder.mgr == nil {
+		return fmt.Errorf("must provide a non-nil Manager")
+	}
+	if blder.forInput.err != nil {
+		return blder.forInput.err
+	}
+
+	srcs, err := blder.doWatch()
+	if err != nil {
+		return err
+	}
+
+	if err := blder.doController(r); err != nil {
+		return err
+	}
+	for _, src := range srcs {
+		if _, err := blder.ctrl.Watch(src); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // doWatch returns the sources of every For, Owns, Watches and

@@ -99,7 +99,8 @@ settle first and assert only on their own objects.
 | A replace that fails to build leaves the old controller running and the name taken | `pkg/manager:TestAReplacementThatFailsToBuildLeavesTheOldControllerRunning` (a watch that cannot sync), `pkg/manager:TestReplaceControllerRefusesAReplacementThatIsNotTheNamedController` (wrong name, unknown name, not a `NamedRunnable`) | |
 | A GVK shared by old and new never drops to zero watches | `pkg/manager:TestAReplacementKeepsSharedInformersRunningAndStopsAndStartsTheOthers` (`Cache.Informers()` between preparing the replacement and stopping the old one: two watches) | |
 | A GVK only the old controller watched is stopped, one only the new one watches is started and delivered in full | same test (Secret informer gone, Namespace informer running, `default` reconciled with reconcile-all off) | |
-| Replacing controllers while events flow and other goroutines start, stop and remove others, with no leaked goroutine or informer | | R3 |
+| `Builder.Replace` builds like `Build`, fails without a controller of that name, and a failed one leaves the old controller registered | `pkg/builder:TestReplaceFailsWithoutAControllerOfThatNameAndAddsNone`, `TestAReplaceThatFailsToBuildLeavesTheOldControllerRegistered`, `TestReplaceTakesTheNameOfNamedAndTheValidationOfBuild` (no cluster) | |
+| Replacing controllers while events flow and other goroutines start, stop and remove others, with no leaked goroutine or informer | `pkg/builder:TestControllersReplacedConcurrentlyWhileEventsFlowAndOthersChurnLeaveNoInformerNorGoroutine` (envtest: `Replace` on a steady name and on three churned names, with and without reconcile-all, while others build, stop, start, remove and watch and writers change objects; `Join`, `NoLeak`, no informer left, last replacement still reconciles, removed controllers silent) | |
 
 ## Concurrency
 
@@ -127,7 +128,7 @@ HTTP/2 connections to the API server, which the transport pools across tests;
 it ignores nothing else.
 
 The stress run is
-`go test -race -count=5 -cpu 1,2,4 -shuffle=on -timeout 5m -run 'Concurrent|Churned' ./pkg/builder/ ./pkg/controller/ ./pkg/manager/ ./pkg/cache/`
+`go test -race -count=5 -cpu 1,2,4 -shuffle=on -timeout 5m -run 'Concurrent|Churned|Replaced' ./pkg/builder/ ./pkg/controller/ ./pkg/manager/ ./pkg/cache/`
 (about 100 seconds); CI runs each test once in `make test`.
 
 | Item | Covered by | Gap |

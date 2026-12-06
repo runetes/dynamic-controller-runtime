@@ -162,6 +162,35 @@ func TestTypedBuilderTakesRawSourcesOfItsRequestType(t *testing.T) {
 	assertRegistered(t, m, "strings")
 }
 
+func TestReplaceFailsWithoutAControllerOfThatNameAndAddsNone(t *testing.T) {
+	m := newManager(t)
+
+	err := builder.ControllerManagedBy(m).For(configMapGVK).Replace(noop{})
+
+	require.ErrorContains(t, err, "no controller named")
+	assertNotRegistered(t, m, "configmap")
+}
+
+func TestAReplaceThatFailsToBuildLeavesTheOldControllerRegistered(t *testing.T) {
+	m := newManager(t)
+	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).Complete(noop{}))
+
+	err := builder.ControllerManagedBy(m).For(configMapGVK).Owns("configmaps").Replace(noop{})
+
+	require.ErrorContains(t, err, "neither a client.Object nor a schema.GroupVersionKind")
+	assertRegistered(t, m, "configmap")
+}
+
+func TestReplaceTakesTheNameOfNamedAndTheValidationOfBuild(t *testing.T) {
+	m := newManager(t)
+	require.NoError(t, builder.ControllerManagedBy(m).Named("mine").For(configMapGVK).Complete(noop{}))
+
+	assert.ErrorContains(t, builder.ControllerManagedBy(m).Named("mine").Replace(noop{}), "there are no watches configured")
+	assert.ErrorContains(t, builder.ControllerManagedBy(m).Named("mine").For(configMapGVK).Replace(nil), "non-nil Reconciler")
+	assert.NoError(t, builder.ControllerManagedBy(m).Named("mine").For(secretGVK).Replace(noop{}))
+	assertRegistered(t, m, "mine")
+}
+
 func TestTheNameStaysUniquePerManager(t *testing.T) {
 	m := newManager(t)
 	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).Complete(noop{}))

@@ -31,6 +31,13 @@ keeps that list equal to the port's actual diff.
   a name already taken) leaves no controller behind and the name free. The
   controller can be stopped and restarted by its name (by default the lowercase
   `For` kind) with `Manager.StopController`/`StartController`.
+- `Replace(r reconcile.TypedReconciler[request], opts ...manager.ReplaceOption) error`
+  is an addition, an alternative to `Complete`/`Build` with the same `For`,
+  `Owns`, `Watches`, `Named` and `WithOptions`: it builds the controller and
+  swaps it for the running one of the same name with `Manager.ReplaceController`
+  (see there), so the name is never free. It fails when no controller has that
+  name, and a failed `Replace` (a build error included) leaves the old controller
+  running. Never call it from the replaced controller's own `Reconcile`.
 - The manager has no global controller options (`GetControllerOptions`), so
   `GroupKindConcurrency` and the global `CacheSyncTimeout` do not apply; set them
   through `WithOptions`. Names are checked per manager, without
