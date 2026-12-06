@@ -180,8 +180,8 @@ type registrations struct {
 	live map[*cache.Registration]bool
 }
 
-func (r *registrations) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler) (*cache.Registration, error) {
-	reg, err := r.Cache.Acquire(ctx, gvr, h)
+func (r *registrations) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler, opts ...cache.AcquireOption) (*cache.Registration, error) {
+	reg, err := r.Cache.Acquire(ctx, gvr, h, opts...)
 	if err == nil {
 		r.mu.Lock()
 		r.live[reg] = true

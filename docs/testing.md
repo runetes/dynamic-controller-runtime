@@ -69,6 +69,16 @@ returns.
 | An informer stops when its last user goes | `pkg/builder:TestWatchesAddedToALiveControllerStartTheirInformersAndRemovingOneStopsOnlyItsOwn` (with four GVKs, removing the Secret watch stops the Secret informer only, then the others one by one); `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (`StopController` stops all four); `pkg/cache:TestReleasingTheLastWatchStopsAndRemovesTheInformer` (informer `IsStopped`, registry empty); `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`StopController`, `RemoveController`); `pkg/manager:TestGracefulShutdownLetsTheInFlightReconcileFinishWithinTheTimeout` (manager stop) | |
 | A GVK shared by two users keeps its informer until both are gone | `pkg/builder:TestAKindSharedByTwoControllersKeepsItsInformerUntilBothAreGone` (two controllers on Secrets: after `StopController` and after `RemoveController` of one, the informer stays with one watch and delivers to the other; removing the second stops it); `pkg/cache:TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther` (two registrations); `pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking` (two watches of one controller) | |
 
+A handler that replaces another on a running informer can skip the initial
+list of what the previous one already received (`cache.SkipDeliveredTo`):
+
+| Item | Covered by | Gap |
+| --- | --- | --- |
+| With the option: no add for existing objects, one add for an object created after | `pkg/cache:TestAHandlerSkippingWhatAPreviousOneReceivedGetsNoAddForExistingObjectsButOneForNewOnes` (envtest) | |
+| Without the option: the full list | `pkg/cache:TestAHandlerWithoutTheSkipOptionGetsTheFullListOfARunningInformer` (envtest) | |
+| A previous handler of an informer that restarted skips nothing | `pkg/cache:TestSkippingAPreviousHandlerOfAnInformerThatRestartedGetsTheFullList` (envtest) | |
+| An object changed since the previous handler got it, or deleted and recreated, is delivered | `pkg/cache:TestAReplayedObjectChangedSinceThePreviousHandlerReceivedItIsDelivered`, `pkg/cache:TestASkippedKeyIsSpentByItsFirstEventSoARecreatedObjectIsDelivered`, `pkg/cache:TestTheTrackerRecordsWhatItsHandlerReceivedForAReplacement` (no cluster) | |
+
 ## Concurrency
 
 `pkg/builder/concurrency_envtest_test.go` churns one running manager for

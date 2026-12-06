@@ -124,6 +124,81 @@ func TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther(t *testing.
 	assert.False(t, keptReg.shared.informer.IsStopped())
 }
 
+// addedUntil returns the names added before and including name, leaving out
+// the ConfigMaps the API server creates itself: only mine are kept.
+func (r *recorder) addedUntil(t *testing.T, name string, mine ...string) []string {
+	t.Helper()
+	var got []string
+	deadline := time.After(eventTimeout)
+	for {
+		select {
+		case n := <-r.added:
+			if slices.Contains(mine, n) {
+				got = append(got, n)
+			}
+			if n == name {
+				return got
+			}
+		case <-deadline:
+			t.Fatalf("no add event for %q within %s, got %v", name, eventTimeout, got)
+		}
+	}
+}
+
+func TestAHandlerSkippingWhatAPreviousOneReceivedGetsNoAddForExistingObjectsButOneForNewOnes(t *testing.T) {
+	c := startCluster(t)
+	c.createConfigMap(t, "existing")
+	previous := newRecorder()
+	prevReg, err := c.cache.Acquire(t.Context(), configMaps, previous.handler())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(prevReg) })
+	previous.waitFor(t, "existing")
+
+	next := newRecorder()
+	nextReg, err := c.cache.Acquire(t.Context(), configMaps, next.handler(), SkipDeliveredTo(prevReg))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(nextReg) })
+	require.Same(t, prevReg.shared, nextReg.shared, "the informer kept running")
+
+	c.createConfigMap(t, "created-after")
+	// Events reach a handler in order: the replay, if any, precedes this one.
+	assert.Equal(t, []string{"created-after"}, next.addedUntil(t, "created-after", "existing", "created-after"))
+}
+
+func TestAHandlerWithoutTheSkipOptionGetsTheFullListOfARunningInformer(t *testing.T) {
+	c := startCluster(t)
+	c.createConfigMap(t, "existing")
+	previous := newRecorder()
+	prevReg, err := c.cache.Acquire(t.Context(), configMaps, previous.handler())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(prevReg) })
+	previous.waitFor(t, "existing")
+
+	next := newRecorder()
+	nextReg, err := c.cache.Acquire(t.Context(), configMaps, next.handler())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(nextReg) })
+
+	c.createConfigMap(t, "created-after")
+	assert.Equal(t, []string{"existing", "created-after"}, next.addedUntil(t, "created-after", "existing", "created-after"))
+}
+
+func TestSkippingAPreviousHandlerOfAnInformerThatRestartedGetsTheFullList(t *testing.T) {
+	c := startCluster(t)
+	c.createConfigMap(t, "existing")
+	prevReg, err := c.cache.Acquire(t.Context(), configMaps, newRecorder().handler())
+	require.NoError(t, err)
+	require.NoError(t, c.cache.Release(prevReg), "the informer stops with its last watch")
+
+	next := newRecorder()
+	nextReg, err := c.cache.Acquire(t.Context(), configMaps, next.handler(), SkipDeliveredTo(prevReg))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.cache.Release(nextReg) })
+
+	c.createConfigMap(t, "created-after")
+	assert.Equal(t, []string{"existing", "created-after"}, next.addedUntil(t, "created-after", "existing", "created-after"))
+}
+
 func TestReleasingTheLastWatchStopsAndRemovesTheInformer(t *testing.T) {
 	c := startCluster(t)
 	first, err := c.cache.Acquire(t.Context(), configMaps, newRecorder().handler())

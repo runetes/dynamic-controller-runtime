@@ -52,7 +52,7 @@ func newFakeCache() *fakeCache {
 	return &fakeCache{mapper: mapper, handlers: map[*cache.Registration]toolscache.ResourceEventHandler{}}
 }
 
-func (c *fakeCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler) (*cache.Registration, error) {
+func (c *fakeCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler, _ ...cache.AcquireOption) (*cache.Registration, error) {
 	if c.block {
 		<-ctx.Done()
 		return nil, ctx.Err()

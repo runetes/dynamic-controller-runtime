@@ -202,6 +202,12 @@ than reading objects.
   list. Release removes that watch's handler and stops the informer when no watch is
   left. Upstream never stops an informer that a source uses, and its
   `RemoveInformer` stops one regardless of who uses it.
+- `Acquire` takes `cache.SkipDeliveredTo(prev)` as an option: on an informer that
+  keeps running, the new handler's initial list leaves out each object `prev`
+  (an earlier registration of the same informer) already received at the same
+  resource version. It is what a controller that replaces another uses to not
+  re-reconcile everything; an object created or changed since, or `prev` on a
+  restarted informer, is delivered as usual.
 - `ActiveInformers()` (named after crossplane's informer-tracking cache) lists the
   running informers.
 - `Informers()` is an addition: one `InformerInfo{GVR, Watches, Synced}` per

@@ -58,7 +58,10 @@ type Cache interface {
 	// no watch holds it, and returns once handler has received the initial
 	// list. When ctx ends first it releases the watch and returns ctx's error;
 	// a resource the API server does not serve therefore blocks until ctx ends.
-	Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error)
+	//
+	// SkipDeliveredTo makes handler skip the initial-list add of each object
+	// that a previous registration on the same running informer already received.
+	Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler, opts ...AcquireOption) (*Registration, error)
 	// Release removes reg's handler from its informer and, when reg was the
 	// last watch on it, stops the informer and returns once it has stopped.
 	// Releasing reg again is a no-op. Never call it from a handler of the
@@ -86,6 +89,26 @@ type InformerInfo struct {
 	Synced bool
 }
 
+// AcquireOption tunes one Acquire.
+type AcquireOption func(*acquireOptions)
+
+type acquireOptions struct {
+	skipDeliveredTo *Registration
+}
+
+// SkipDeliveredTo makes the new handler skip the initial-list add of every
+// object prev already received at the same resource version, so a handler
+// that replaces prev does not see again what prev handled. It applies only
+// when prev is on the informer that is running now, and only to the replay
+// of the informer's current objects: an object created or changed afterwards,
+// or one prev had not received yet, is delivered as usual. A nil prev, one
+// on another informer (the informer stopped and restarted meanwhile) or one
+// on another resource skips nothing, so the handler gets the full list.
+// prev may already be released.
+func SkipDeliveredTo(prev *Registration) AcquireOption {
+	return func(o *acquireOptions) { o.skipDeliveredTo = prev }
+}
+
 // Registration is one watch: an event handler added to a shared informer.
 type Registration struct {
 	gvr      schema.GroupVersionResource
@@ -93,6 +116,96 @@ type Registration struct {
 	shared   *sharedInformer
 	handler  toolscache.ResourceEventHandlerRegistration
 	released bool // guarded by owner.mu
+	tracker  *deliveryTracker
+}
+
+// deliveryTracker records, per object key, the resource version of the last
+// add or update its handler received, and what a replacement handler must
+// skip.
+type deliveryTracker struct {
+	inner toolscache.ResourceEventHandler
+
+	mu        sync.Mutex
+	delivered map[string]string // object key -> resource version
+	skip      map[string]string // initial-list adds to swallow once, by key
+}
+
+func newDeliveryTracker(inner toolscache.ResourceEventHandler, skip map[string]string) *deliveryTracker {
+	return &deliveryTracker{inner: inner, delivered: make(map[string]string), skip: skip}
+}
+
+func (t *deliveryTracker) snapshot() map[string]string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]string, len(t.delivered))
+	for k, v := range t.delivered {
+		out[k] = v
+	}
+	return out
+}
+
+func objectKeyAndVersion(obj any) (key, version string) {
+	key, err := toolscache.DeletionHandlingMetaNamespaceKeyFunc(obj)
+	if err != nil {
+		return "", ""
+	}
+	if m, err := meta.Accessor(obj); err == nil {
+		version = m.GetResourceVersion()
+	}
+	return key, version
+}
+
+// swallow reports whether this add is an initial-list replay of an object the
+// previous handler already received; the skip entry is spent either way.
+func (t *deliveryTracker) swallow(key, version string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	seen, ok := t.skip[key]
+	if !ok {
+		return false
+	}
+	delete(t.skip, key)
+	return seen == version
+}
+
+func (t *deliveryTracker) forget(key string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.skip, key)
+}
+
+func (t *deliveryTracker) record(key, version string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.delivered[key] = version
+}
+
+func (t *deliveryTracker) OnAdd(obj any, isInInitialList bool) {
+	key, version := objectKeyAndVersion(obj)
+	if isInInitialList && t.swallow(key, version) {
+		// Counts as delivered: the previous handler had it.
+		t.record(key, version)
+		return
+	}
+	t.forget(key)
+	t.inner.OnAdd(obj, isInInitialList)
+	t.record(key, version)
+}
+
+func (t *deliveryTracker) OnUpdate(oldObj, newObj any) {
+	key, version := objectKeyAndVersion(newObj)
+	t.forget(key)
+	t.inner.OnUpdate(oldObj, newObj)
+	t.record(key, version)
+}
+
+func (t *deliveryTracker) OnDelete(obj any) {
+	key, _ := objectKeyAndVersion(obj)
+	t.forget(key)
+	t.inner.OnDelete(obj)
+	t.mu.Lock()
+	delete(t.delivered, key)
+	t.mu.Unlock()
 }
 
 // GVR is the resource this watch observes.
@@ -162,8 +275,12 @@ func newInformerCache(client metadata.Interface, resync time.Duration) *informer
 	}
 }
 
-func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error) {
-	reg, err := c.register(gvr, handler)
+func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler, opts ...AcquireOption) (*Registration, error) {
+	var o acquireOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	reg, err := c.register(gvr, handler, o.skipDeliveredTo)
 	if err != nil {
 		return nil, err
 	}
@@ -175,21 +292,28 @@ func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionReso
 
 // register adds handler under the lock, so that no Release can stop the
 // informer between its lookup and the handler joining it.
-func (c *informerCache) register(gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler) (*Registration, error) {
+func (c *informerCache) register(gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler, prev *Registration) (*Registration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	shared, ok := c.informers[gvr]
 	if !ok {
 		shared = c.start(gvr)
 	}
-	handle, err := shared.informer.AddEventHandler(handler)
+	// The snapshot is taken before the handler joins, so every replayed add
+	// it covers is in it.
+	var skip map[string]string
+	if ok && prev != nil && prev.owner == c && prev.shared == shared {
+		skip = prev.tracker.snapshot()
+	}
+	tracker := newDeliveryTracker(handler, skip)
+	handle, err := shared.informer.AddEventHandler(tracker)
 	if err != nil {
 		if !ok {
 			c.stopLocked(gvr, shared)
 		}
 		return nil, fmt.Errorf("add an event handler to the %s informer: %w", gvr, err)
 	}
-	reg := &Registration{gvr: gvr, owner: c, shared: shared, handler: handle}
+	reg := &Registration{gvr: gvr, owner: c, shared: shared, handler: handle, tracker: tracker}
 	shared.watches[reg] = struct{}{}
 	return reg, nil
 }
