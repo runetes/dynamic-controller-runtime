@@ -38,6 +38,14 @@ keeps that list equal to the port's actual diff.
   (see there), so the name is never free. It fails when no controller has that
   name, and a failed `Replace` (a build error included) leaves the old controller
   running. Never call it from the replaced controller's own `Reconcile`.
+- `AddOrReplace(r reconcile.TypedReconciler[request], opts ...manager.ReplaceOption) error`
+  is an addition, shaped like `Replace` and for code that does not know whether
+  its controller exists (a reconciler of custom resources, say): it builds the
+  controller and registers it with `Manager.AddOrReplace`, which replaces the
+  controller of that name as `Replace` does, or adds it as `Build` does when
+  there is none. It never fails because another call added or removed the name
+  in between; a failed one (a build error included) changes nothing. Never call
+  it from the replaced controller's own `Reconcile`.
 - The manager has no global controller options (`GetControllerOptions`), so
   `GroupKindConcurrency` and the global `CacheSyncTimeout` do not apply; set them
   through `WithOptions`. Names are checked per manager, without

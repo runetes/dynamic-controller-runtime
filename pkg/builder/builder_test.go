@@ -191,6 +191,31 @@ func TestReplaceTakesTheNameOfNamedAndTheValidationOfBuild(t *testing.T) {
 	assertRegistered(t, m, "mine")
 }
 
+func TestAddOrReplaceAddsWhenNoControllerHasTheNameAndReplacesWhenOneDoes(t *testing.T) {
+	m := newManager(t)
+
+	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).AddOrReplace(noop{}))
+	assertRegistered(t, m, "configmap")
+
+	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).AddOrReplace(noop{}), "a second call replaces")
+	require.NoError(t, builder.ControllerManagedBy(m).For(secretGVK).Named("configmap").AddOrReplace(noop{}, manager.WithReconcileAll(false)))
+	assertRegistered(t, m, "configmap")
+	assertNotRegistered(t, m, "secret")
+}
+
+func TestAddOrReplaceTakesTheValidationOfBuildAndAFailedOneChangesNothing(t *testing.T) {
+	m := newManager(t)
+
+	assert.ErrorContains(t, builder.ControllerManagedBy(m).Named("mine").AddOrReplace(noop{}), "there are no watches configured")
+	assert.ErrorContains(t, builder.ControllerManagedBy(m).Named("mine").For(configMapGVK).AddOrReplace(nil), "non-nil Reconciler")
+	assertNotRegistered(t, m, "mine")
+
+	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).Complete(noop{}))
+	err := builder.ControllerManagedBy(m).For(configMapGVK).Owns("configmaps").AddOrReplace(noop{})
+	require.ErrorContains(t, err, "neither a client.Object nor a schema.GroupVersionKind")
+	assertRegistered(t, m, "configmap")
+}
+
 func TestTheNameStaysUniquePerManager(t *testing.T) {
 	m := newManager(t)
 	require.NoError(t, builder.ControllerManagedBy(m).For(configMapGVK).Complete(noop{}))

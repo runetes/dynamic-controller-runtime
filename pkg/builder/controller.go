@@ -261,6 +261,25 @@ func (blder *TypedBuilder[request]) Replace(r reconcile.TypedReconciler[request]
 	return blder.mgr.ReplaceController(named.Name(), named, opts...)
 }
 
+// AddOrReplace builds the controller like Build, as an alternative to Complete
+// and Build, and registers it with Manager.AddOrReplace: it swaps the running
+// controller of the same name as Replace does, or adds it, as Build does, when
+// no controller has that name. Calls racing on one name never fail on it, and
+// a failed AddOrReplace (a build error included) leaves the old controller
+// registered. The name is that of Named or the lowercase kind of For; opts are
+// the manager's ReplaceOptions, such as manager.WithReconcileAll, which need a
+// controller that can skip what its predecessor received (every one from this
+// package).
+//
+// Never call AddOrReplace from the Reconcile of the controller it replaces:
+// stopping that controller waits for the reconcile to return.
+func (blder *TypedBuilder[request]) AddOrReplace(r reconcile.TypedReconciler[request], opts ...manager.ReplaceOption) error {
+	if err := blder.prepare(r); err != nil {
+		return err
+	}
+	return blder.mgr.AddOrReplace(blder.ctrl, opts...)
+}
+
 // prepare builds blder.ctrl with every watch set, not yet known to the manager.
 func (blder *TypedBuilder[request]) prepare(r reconcile.TypedReconciler[request]) error {
 	if isNil(r) {
