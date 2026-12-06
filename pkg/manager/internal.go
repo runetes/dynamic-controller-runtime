@@ -45,6 +45,10 @@ import (
 // waiting.
 var testHookStopControllerWaits func(name string)
 
+// testHookReplacePrepared, when set by a test, is called once ReplaceController
+// prepared the replacement, before it stops the old controller.
+var testHookReplacePrepared func(name string)
+
 type controllerManager struct {
 	config     *rest.Config
 	httpClient *http.Client
@@ -83,6 +87,7 @@ type controllerManager struct {
 
 // runnable is one Runnable of the manager.
 type runnable struct {
+	// r is replaced by ReplaceController; guarded by cm.mu.
 	r                  Runnable
 	name               string // empty for a runnable that is not a NamedRunnable
 	needLeaderElection bool
@@ -90,6 +95,12 @@ type runnable struct {
 	paused bool
 	// current is the latest Start, nil before the first.
 	current *run
+	// swap holds one token while a ReplaceController of this name runs, so that
+	// two replaces serialise.
+	swap chan struct{}
+	// swapping is true while a ReplaceController stops r: nothing else starts
+	// the runnable, the replace does.
+	swapping bool
 }
 
 // run is one Start of a runnable.
@@ -139,7 +150,7 @@ func (cm *controllerManager) Add(r Runnable) error {
 	if r == nil {
 		return errors.New("must specify a non-nil Runnable")
 	}
-	e := &runnable{r: r, needLeaderElection: true}
+	e := &runnable{r: r, needLeaderElection: true, swap: make(chan struct{}, 1)}
 	if le, ok := r.(LeaderElectionRunnable); ok {
 		e.needLeaderElection = le.NeedLeaderElection()
 	}
@@ -163,22 +174,30 @@ func (cm *controllerManager) Add(r Runnable) error {
 	return nil
 }
 
+// startableLocked reports whether e may run now: the manager runs and is not
+// stopping, e is not paused, and the manager is elected when e needs it.
+// cm.mu must be held.
+func (cm *controllerManager) startableLocked(e *runnable) bool {
+	if !cm.started || cm.stopping || e.paused {
+		return false
+	}
+	return !e.needLeaderElection || cm.isElected
+}
+
 // startLocked starts e if the manager runs, e is not paused or running, and
 // the manager is elected when e needs it. cm.mu must be held. A runnable
 // whose previous Start has not returned is not started.
 func (cm *controllerManager) startLocked(e *runnable) {
-	if !cm.started || cm.stopping || e.paused || e.running() {
-		return
-	}
-	if e.needLeaderElection && !cm.isElected {
+	if e.swapping || !cm.startableLocked(e) || e.running() {
 		return
 	}
 	ctx, cancel := context.WithCancel(cm.internalCtx)
 	r := &run{cancel: cancel, done: make(chan struct{})}
 	e.current = r
+	runner := e.r
 	go func() {
 		defer close(r.done)
-		err := e.r.Start(ctx)
+		err := runner.Start(ctx)
 		cm.mu.Lock()
 		requested := r.stopRequested
 		if requested {

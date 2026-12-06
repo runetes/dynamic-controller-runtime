@@ -50,7 +50,7 @@ func (c cluster) create(t *testing.T, gvr schema.GroupVersionResource, namespace
 	t.Helper()
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "v1",
-		"kind":       map[string]string{"configmaps": "ConfigMap", "namespaces": "Namespace"}[gvr.Resource],
+		"kind":       map[string]string{"configmaps": "ConfigMap", "namespaces": "Namespace", "secrets": "Secret"}[gvr.Resource],
 		"metadata":   map[string]any{"name": name, "namespace": namespace},
 	}}
 	_, err := c.client.Resource(gvr).Namespace(namespace).Create(t.Context(), obj, metav1.CreateOptions{})

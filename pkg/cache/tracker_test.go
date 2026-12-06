@@ -40,6 +40,32 @@ func TestASkippedKeyIsSpentByItsFirstEventSoARecreatedObjectIsDelivered(t *testi
 	assert.Equal(t, []string{"a", "b"}, *added)
 }
 
+func TestASnapshotTakenWhileTheHandlerStillRunsHoldsTheObjectItIsHandling(t *testing.T) {
+	handling, release := make(chan struct{}), make(chan struct{})
+	inner := toolscache.ResourceEventHandlerFuncs{
+		AddFunc:    func(any) { handling <- struct{}{}; <-release },
+		UpdateFunc: func(any, any) { handling <- struct{}{}; <-release },
+	}
+	tracker := newDeliveryTracker(inner, nil)
+
+	done := make(chan struct{})
+	go func() { defer close(done); tracker.OnAdd(partial("a", "1"), true) }()
+	<-handling
+	duringAdd := tracker.snapshot()
+	release <- struct{}{}
+	<-done
+
+	done = make(chan struct{})
+	go func() { defer close(done); tracker.OnUpdate(partial("a", "1"), partial("a", "2")) }()
+	<-handling
+	duringUpdate := tracker.snapshot()
+	release <- struct{}{}
+	<-done
+
+	assert.Equal(t, map[string]string{"ns/a": "1"}, duringAdd, "a replacement must skip an object the previous handler is handling")
+	assert.Equal(t, map[string]string{"ns/a": "2"}, duringUpdate)
+}
+
 func TestTheTrackerRecordsWhatItsHandlerReceivedForAReplacement(t *testing.T) {
 	tracker, _ := trackerRecordingAdds(nil)
 

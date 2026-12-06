@@ -187,16 +187,19 @@ func (t *deliveryTracker) OnAdd(obj any, isInInitialList bool) {
 		t.record(key, version)
 		return
 	}
+	// Recorded before the handler runs, so that a snapshot taken while it still
+	// handles the object already holds it: a replacement registered then must
+	// not get the object again in its replay.
 	t.forget(key)
-	t.inner.OnAdd(obj, isInInitialList)
 	t.record(key, version)
+	t.inner.OnAdd(obj, isInInitialList)
 }
 
 func (t *deliveryTracker) OnUpdate(oldObj, newObj any) {
 	key, version := objectKeyAndVersion(newObj)
 	t.forget(key)
-	t.inner.OnUpdate(oldObj, newObj)
 	t.record(key, version)
+	t.inner.OnUpdate(oldObj, newObj)
 }
 
 func (t *deliveryTracker) OnDelete(obj any) {

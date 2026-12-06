@@ -103,6 +103,28 @@ type Manager interface {
 	// forgets it, so its name can be used again.
 	RemoveController(name string) error
 
+	// ReplaceController swaps the controller named name for r, a NamedRunnable
+	// of the same name, so that its parameters can change: the name is never
+	// free in between, and the replacement is built before anything stops. When
+	// the controller runs and r is a Successor (a controller from
+	// controller.New or NewUnmanaged is), the replacement first starts its
+	// sources while the old controller still holds its own, so a shared informer
+	// never stops and restarts; then the old controller stops (its Start has
+	// returned and its workers are drained), and the replacement starts with the
+	// requests the old one had queued or was about to retry. An error preparing
+	// the replacement leaves the old controller running. WithReconcileAll
+	// chooses whether the replacement reconciles every existing object again.
+	//
+	// A controller that is stopped (StopController), or a manager that has not
+	// started, takes r in place and keeps its state: r starts with
+	// StartController or Start, from the full initial list.
+	//
+	// Calls for one name, and StopController or RemoveController of it,
+	// serialise. r must not be added to the manager and must not have started.
+	// Never call it from the replaced controller's own Reconcile: stopping
+	// waits for that reconcile to return.
+	ReplaceController(name string, r Runnable, opts ...ReplaceOption) error
+
 	// GetConfig returns an initialized Config.
 	GetConfig() *rest.Config
 
@@ -242,6 +264,41 @@ type LeaderElectionRunnable interface {
 type NamedRunnable interface {
 	Runnable
 	Name() string
+}
+
+// ReplaceOptions are the arguments of Manager.ReplaceController, as set by
+// ReplaceOption.
+type ReplaceOptions struct {
+	// ReconcileAll makes the replacement reconcile every existing object, as a
+	// controller that starts fresh does. When false, it skips the objects the
+	// old controller already received, at their current version; objects of a
+	// resource the old controller did not watch, objects created or changed
+	// since, and requests the old controller had queued are reconciled.
+	ReconcileAll bool
+}
+
+// ReplaceOption tunes one ReplaceController.
+type ReplaceOption func(*ReplaceOptions)
+
+// WithReconcileAll sets ReplaceOptions.ReconcileAll, true by default: neither
+// ReplaceController nor WithReconcileAll exists in controller-runtime.
+func WithReconcileAll(reconcileAll bool) ReplaceOption {
+	return func(o *ReplaceOptions) { o.ReconcileAll = reconcileAll }
+}
+
+// Successor is a NamedRunnable that can take over from a running runnable of
+// the same name without a gap in what it watches. ReplaceController calls
+// Prepare before stopping the old runnable, then either starts the successor
+// (Start) once the old one returned, or calls Abort.
+type Successor interface {
+	NamedRunnable
+	// Prepare starts what the successor watches while prev, the runnable it
+	// replaces, still runs, and prepares to carry over prev's pending work.
+	// ctx ends when the manager stops. An error leaves nothing started.
+	Prepare(ctx context.Context, prev Runnable, opts ReplaceOptions) error
+	// Abort undoes a Prepare whose Start will not come, and returns once what
+	// Prepare started has stopped.
+	Abort() error
 }
 
 // New returns a new Manager for creating Controllers.

@@ -78,6 +78,28 @@ list of what the previous one already received (`cache.SkipDeliveredTo`):
 | Without the option: the full list | `pkg/cache:TestAHandlerWithoutTheSkipOptionGetsTheFullListOfARunningInformer` (envtest) | |
 | A previous handler of an informer that restarted skips nothing | `pkg/cache:TestSkippingAPreviousHandlerOfAnInformerThatRestartedGetsTheFullList` (envtest) | |
 | An object changed since the previous handler got it, or deleted and recreated, is delivered | `pkg/cache:TestAReplayedObjectChangedSinceThePreviousHandlerReceivedItIsDelivered`, `pkg/cache:TestASkippedKeyIsSpentByItsFirstEventSoARecreatedObjectIsDelivered`, `pkg/cache:TestTheTrackerRecordsWhatItsHandlerReceivedForAReplacement` (no cluster) | |
+| An object the previous handler is still handling when the replacement registers is skipped, not delivered twice | `pkg/cache:TestASnapshotTakenWhileTheHandlerStillRunsHoldsTheObjectItIsHandling` (the tracker records before it calls the handler; no cluster) | |
+
+## Replacing a controller
+
+`Manager.ReplaceController` (`pkg/manager/replace_envtest_test.go`, envtest on a
+running manager) swaps a running controller for a new one of the same name. The
+old and new controllers tag what they reconcile, so each item below reads off
+which of them handled which object. The ConfigMaps the cluster ships
+(`kube-root-ca.crt`) are reconciled too, so the tests let the old controller
+settle first and assert only on their own objects.
+
+| Item | Covered by | Gap |
+| --- | --- | --- |
+| Changed parameters (the reconciler's tag) are observed, and the old controller reconciles nothing afterwards | `pkg/manager:TestAReplacementWithChangedParametersReconcilesEveryExistingObjectOnceByDefault` | |
+| `WithReconcileAll(true)` (the default) reconciles every existing object once | `pkg/manager:TestAReplacementWithChangedParametersReconcilesEveryExistingObjectOnceByDefault` | |
+| `WithReconcileAll(false)` reconciles no existing object until it changes | `pkg/manager:TestReplacingWithoutReconcileAllReconcilesNoExistingObjectUntilItChanges` (an object created afterwards is reconciled) | |
+| An object created during the swap is reconciled exactly once by the new controller, never by the old one, with and without reconcile-all | `pkg/manager:TestAnObjectCreatedDuringTheSwapIsReconciledExactlyOnceByTheReplacement` (created once the old controller is told to stop, after the replacement's own watch queued it) | |
+| Requests the old queue held but never processed are carried over, the one in flight is not reconciled again | `pkg/manager:TestRequestsTheOldControllerQueuedButDidNotReconcileAreCarriedToTheReplacement` | |
+| A replace that fails to build leaves the old controller running and the name taken | `pkg/manager:TestAReplacementThatFailsToBuildLeavesTheOldControllerRunning` (a watch that cannot sync), `pkg/manager:TestReplaceControllerRefusesAReplacementThatIsNotTheNamedController` (wrong name, unknown name, not a `NamedRunnable`) | |
+| A GVK shared by old and new never drops to zero watches | `pkg/manager:TestAReplacementKeepsSharedInformersRunningAndStopsAndStartsTheOthers` (`Cache.Informers()` between preparing the replacement and stopping the old one: two watches) | |
+| A GVK only the old controller watched is stopped, one only the new one watches is started and delivered in full | same test (Secret informer gone, Namespace informer running, `default` reconciled with reconcile-all off) | |
+| Replacing controllers while events flow and other goroutines start, stop and remove others, with no leaked goroutine or informer | | R3 |
 
 ## Concurrency
 

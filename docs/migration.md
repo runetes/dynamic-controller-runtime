@@ -57,6 +57,26 @@ keeps that list equal to the port's actual diff.
   `StopController` or `RemoveController` from that controller's own `Reconcile`:
   stopping waits for the reconcile to return. `StartController` during a
   `StopController` waits for it, and fails once the manager stops.
+- `ReplaceController(name string, r Runnable, opts ...ReplaceOption) error` and
+  `WithReconcileAll(bool)` are additions, for changing a controller's
+  parameters. `r` is a `NamedRunnable` of the same name (a controller from
+  `controller.NewUnmanaged`, not added to the manager); the name is never free
+  in between. The replacement's watches start first, next to the old
+  controller's on the same informers, so a shared informer never stops; then the
+  old controller stops and the replacement starts, with the requests the old one
+  had queued or was waiting to retry. An error preparing the replacement leaves
+  the old controller running. `WithReconcileAll` is `true` by default, as a
+  fresh start or `RemoveController` plus `Add` today: the replacement reconciles
+  every existing object. With `false` it skips the objects the old controller
+  already received (at their current version); objects of a resource the old
+  controller did not watch are reconciled, and so are those created or changed
+  since. Replacing a stopped controller installs `r` stopped, to start from its
+  full list with `StartController`. A `StopController` or `RemoveController`
+  racing with a replace wins. Never call `ReplaceController` from the replaced
+  controller's own `Reconcile`: stopping waits for the reconcile to return.
+  `manager.Successor` (`Prepare`, `Abort`) is the interface a replacement
+  implements to take over this way; a `NamedRunnable` that does not simply
+  replaces the old one after it stopped, and cannot use `WithReconcileAll(false)`.
 - Runnables run under a context that does not end with `Start`'s: when it ends,
   the manager cancels the runnables without leader election first, waits for
   them, then cancels and waits for the leader ones, as upstream's runnable
@@ -179,6 +199,10 @@ keeps that list equal to the port's actual diff.
   by its GroupVersionKind or GroupVersionResource.
 - `StoppableSource` (`Stop() error`) is an addition; every Kind source implements
   it. `Stop` releases that source's watch on the shared informer.
+- `ReplacingSource` (`StartReplacing(ctx, queue, prev)`) is an addition, which
+  `ReplaceController` uses: a Kind source started with the sources of the
+  controller it replaces skips, on a resource they watched, the objects they
+  already delivered (`cache.SkipDeliveredTo`).
 - A Kind source releases its watch when the context given to `Start` ends, and
   can then `Start` again (a restarted controller reuses it); `Start` while it
   runs fails. Upstream's Kind starts once.

@@ -92,6 +92,23 @@ type StoppableSource interface {
 	Stop() error
 }
 
+// ReplacingSource is a source that can start while the sources of the controller
+// it replaces still run, and then skip what they already delivered. Kind sources
+// are ReplacingSources.
+type ReplacingSource = TypedReplacingSource[reconcile.Request]
+
+// TypedReplacingSource is a TypedSource that can take over from other sources.
+type TypedReplacingSource[request comparable] interface {
+	TypedSource[request]
+	// StartReplacing is Start for a source whose controller replaces another:
+	// prev are the running sources of the replaced controller. A Kind source
+	// then skips the initial-list add of each object that a prev Kind source on
+	// the same resource already delivered at the same resource version
+	// (cache.SkipDeliveredTo); objects the previous controller did not see, and
+	// resources it did not watch, are delivered in full.
+	StartReplacing(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request], prev []TypedSource[request]) error
+}
+
 // Kind creates a SyncingSource that watches the resource of obj's
 // GroupVersionKind, read from obj's TypeMeta and mapped to a resource through
 // cache.RESTMapper(). Events carry *metav1.PartialObjectMetadata, so object
@@ -166,12 +183,35 @@ type kindRun struct {
 	// done is closed once the watch is released, or once a failed start ended.
 	done       chan struct{}
 	releaseErr error // written before done is closed
+	// prev are the sources this run replaces, nil for a plain Start.
+	prev []any
+	// reg is the cache registration while the run holds one; guarded by the
+	// source's mu.
+	reg *cache.Registration
 }
 
 var (
-	_ SyncingSource   = &kind[client.Object, reconcile.Request]{}
-	_ StoppableSource = &kind[client.Object, reconcile.Request]{}
+	_ SyncingSource     = &kind[client.Object, reconcile.Request]{}
+	_ StoppableSource   = &kind[client.Object, reconcile.Request]{}
+	_ ReplacingSource   = &kind[client.Object, reconcile.Request]{}
+	_ registrationOwner = &kind[client.Object, reconcile.Request]{}
 )
+
+// registrationOwner is a source that may hold a cache registration.
+type registrationOwner interface {
+	registration() *cache.Registration
+}
+
+// registration is the cache registration of the running watch, nil when there
+// is none.
+func (k *kind[object, request]) registration() *cache.Registration {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.current == nil {
+		return nil
+	}
+	return k.current.reg
+}
 
 func (k *kind[object, request]) validate() error {
 	if isNil(k.cache) {
@@ -195,6 +235,19 @@ func (k *kind[object, request]) validate() error {
 // Once released, the source can start again, so a restarted controller reuses
 // it.
 func (k *kind[object, request]) Start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request]) error {
+	return k.start(ctx, queue, nil)
+}
+
+// StartReplacing implements ReplacingSource.
+func (k *kind[object, request]) StartReplacing(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request], prev []TypedSource[request]) error {
+	owners := make([]any, len(prev))
+	for i, p := range prev {
+		owners[i] = p
+	}
+	return k.start(ctx, queue, owners)
+}
+
+func (k *kind[object, request]) start(ctx context.Context, queue workqueue.TypedRateLimitingInterface[request], prev []any) error {
 	if err := k.validate(); err != nil {
 		return err
 	}
@@ -206,6 +259,7 @@ func (k *kind[object, request]) Start(ctx context.Context, queue workqueue.Typed
 	run := &kindRun{
 		startedErr: make(chan error, 1), // buffered so that the goroutine never blocks on a WaitForSync nobody calls
 		done:       make(chan struct{}),
+		prev:       prev,
 	}
 	ctx, run.cancel = context.WithCancel(ctx)
 	k.current = run
@@ -220,14 +274,34 @@ func (k *kind[object, request]) run(ctx context.Context, run *kindRun, queue wor
 		run.startedErr <- err
 		return
 	}
-	reg, err := k.cache.Acquire(ctx, gvr, newEventHandler(ctx, queue, k.handler, k.predicates))
+	var opts []cache.AcquireOption
+	if prev := previousRegistration(run.prev, gvr); prev != nil {
+		opts = append(opts, cache.SkipDeliveredTo(prev))
+	}
+	reg, err := k.cache.Acquire(ctx, gvr, newEventHandler(ctx, queue, k.handler, k.predicates), opts...)
 	if err != nil {
 		run.startedErr <- fmt.Errorf("%s: %w", k, err)
 		return
 	}
+	k.mu.Lock()
+	run.reg = reg
+	k.mu.Unlock()
 	close(run.startedErr)
 	<-ctx.Done()
 	run.releaseErr = k.cache.Release(reg)
+}
+
+// previousRegistration is the registration of the first of prev that watches
+// gvr, nil when none does.
+func previousRegistration(prev []any, gvr schema.GroupVersionResource) *cache.Registration {
+	for _, p := range prev {
+		if o, ok := p.(registrationOwner); ok {
+			if reg := o.registration(); reg != nil && reg.GVR() == gvr {
+				return reg
+			}
+		}
+	}
+	return nil
 }
 
 // resource maps the source's kind to a resource, retrying until ctx ends: a
