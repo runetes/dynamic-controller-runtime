@@ -84,6 +84,22 @@ keeps that list equal to the port's actual diff.
   `manager.Successor` (`Prepare`, `Abort`) is the interface a replacement
   implements to take over this way; a `NamedRunnable` that does not simply
   replaces the old one after it stopped, and cannot use `WithReconcileAll(false)`.
+- `AddOrReplace(r Runnable, opts ...ReplaceOption) error` is an addition, so is
+  a new method of the `Manager` interface: a type that implements `Manager`
+  (a fake, a wrapper) must add it, and may delegate to `ReplaceController` and
+  `Add`. `r` is a `NamedRunnable`. When a controller of its name exists the call
+  is `ReplaceController(name, r, opts...)`, with the same options and
+  guarantees (the name is never free, eventual consistency: an event of the
+  overlap may still go to the old controller); otherwise it is `Add`. Calls
+  racing on one name never fail with "already exists" or "no controller named":
+  one adds, the others replace in turn. A `RemoveController` racing with it
+  either comes first, and `r` is registered, or comes second and the call
+  fails with "was removed or the manager stopped while it was replaced"; the
+  name is never left half registered. `WithReconcileAll(false)` needs a
+  `Successor`, and `AddOrReplace` refuses a runnable that is not one even when
+  the name is free, so the result does not depend on who registered first.
+  Also, `Add` of a name that `RemoveController` just freed now waits for the
+  removed run to return, so two runnables of one name never run together.
 - Runnables run under a context that does not end with `Start`'s: when it ends,
   the manager cancels the runnables without leader election first, waits for
   them, then cancels and waits for the leader ones, as upstream's runnable

@@ -83,6 +83,9 @@ type controllerManager struct {
 	elected        chan struct{}
 	runnables      []*runnable
 	named          map[string]*runnable
+	// removing holds, per name, the run a RemoveController still waits for,
+	// so that Add does not start a runnable of that name before it returned.
+	removing map[string]*run
 }
 
 // runnable is one Runnable of the manager.
@@ -164,8 +167,21 @@ func (cm *controllerManager) Add(r Runnable) error {
 		return errors.New("manager is stopping, cannot add a runnable")
 	}
 	if e.name != "" {
+		// A RemoveController frees the name at once but its run may still be
+		// stopping: the runnable of the same name starts once it has.
+		for removing := cm.removing[e.name]; removing != nil && !isClosed(removing.done); removing = cm.removing[e.name] {
+			cm.mu.Unlock()
+			select {
+			case <-removing.done:
+			case <-cm.stopped:
+			}
+			cm.mu.Lock()
+			if cm.stopping {
+				return errors.New("manager is stopping, cannot add a runnable")
+			}
+		}
 		if _, ok := cm.named[e.name]; ok {
-			return fmt.Errorf("controller with name %q already exists in this manager; controller names must be unique per manager", e.name)
+			return fmt.Errorf("controller with name %q %w in this manager; controller names must be unique per manager", e.name, errNameTaken)
 		}
 		cm.named[e.name] = e
 	}
@@ -276,6 +292,9 @@ func (cm *controllerManager) stopController(name string, remove bool) error {
 	}
 	if remove {
 		delete(cm.named, name)
+		if r != nil {
+			cm.removing[name] = r
+		}
 		cm.runnables = slices.DeleteFunc(cm.runnables, func(o *runnable) bool { return o == e })
 	}
 	byShutdown := r != nil && r.byShutdown
@@ -288,6 +307,13 @@ func (cm *controllerManager) stopController(name string, remove bool) error {
 		testHookStopControllerWaits(name)
 	}
 	err := r.wait(name)
+	if remove {
+		cm.mu.Lock()
+		if cm.removing[name] == r {
+			delete(cm.removing, name)
+		}
+		cm.mu.Unlock()
+	}
 	if byShutdown {
 		return nil
 	}

@@ -59,7 +59,8 @@ type Manager interface {
 	// Add will cause the Runnable to be started when Start is called, or at
 	// once on a running manager. A Runnable implementing NamedRunnable is a
 	// controller the manager starts and stops by name; names are unique per
-	// manager. A Runnable needs leader election unless it implements
+	// manager, and a name RemoveController just freed starts again once the
+	// removed controller's Start has returned. A Runnable needs leader election unless it implements
 	// LeaderElectionRunnable and returns false.
 	Add(Runnable) error
 
@@ -124,6 +125,21 @@ type Manager interface {
 	// Never call it from the replaced controller's own Reconcile: stopping
 	// waits for that reconcile to return.
 	ReplaceController(name string, r Runnable, opts ...ReplaceOption) error
+
+	// AddOrReplace registers r, a NamedRunnable, under its own name: as
+	// ReplaceController, with the same options and guarantees, when a
+	// controller of that name exists, as Add otherwise. Calls racing on one
+	// name never fail with "already exists" or "no controller named": one adds,
+	// the others replace in turn. A RemoveController racing with the call either
+	// leaves r registered (the remove came first) or makes the call fail with
+	// "was removed or the manager stopped while it was replaced"; the name is
+	// never left half registered. Like ReplaceController it is eventually
+	// consistent: an event of the overlap may go to the controller being
+	// replaced. WithReconcileAll(false) needs a Successor, whether the name
+	// exists or not, so the answer does not depend on who registered first.
+	// The rules of ReplaceController apply to r, and so does its warning: never
+	// call it from the replaced controller's own Reconcile.
+	AddOrReplace(r Runnable, opts ...ReplaceOption) error
 
 	// GetConfig returns an initialized Config.
 	GetConfig() *rest.Config
@@ -361,6 +377,7 @@ func New(config *rest.Config, options Options) (Manager, error) {
 		stopped:                       make(chan struct{}),
 		errChan:                       make(chan error, 1),
 		named:                         map[string]*runnable{},
+		removing:                      map[string]*run{},
 	}, nil
 }
 

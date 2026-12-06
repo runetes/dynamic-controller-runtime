@@ -22,6 +22,69 @@ import (
 	"fmt"
 )
 
+var (
+	// errNoController is wrapped by the errors of a call that needs a
+	// controller of a name that is not (or no longer) registered.
+	errNoController = errors.New("no controller named")
+	// errNameTaken is wrapped by Add's error for a name that is registered.
+	errNameTaken = errors.New("already exists")
+)
+
+// replacement validates what ReplaceController and AddOrReplace take.
+func replacement(name string, r Runnable, opts []ReplaceOption) (ReplaceOptions, Successor, error) {
+	o := ReplaceOptions{ReconcileAll: true}
+	for _, opt := range opts {
+		opt(&o)
+	}
+	next, ok := r.(NamedRunnable)
+	if !ok {
+		return o, nil, errors.New("the replacement must be a non-nil NamedRunnable")
+	}
+	if next.Name() != name {
+		return o, nil, fmt.Errorf("the replacement is named %q, not %q", next.Name(), name)
+	}
+	successor, isSuccessor := r.(Successor)
+	if !o.ReconcileAll && !isSuccessor {
+		return o, nil, fmt.Errorf("cannot skip the objects the old controller received: %T is not a manager.Successor", r)
+	}
+	return o, successor, nil
+}
+
+// AddOrReplace implements Manager. A call racing with others on one name
+// retries: a name that was free and is taken by the time Add looks, or taken
+// and removed by the time the replace looks, is the other side's progress, so
+// the loop ends once this call's turn comes, and the call never fails on it.
+func (cm *controllerManager) AddOrReplace(r Runnable, opts ...ReplaceOption) error {
+	named, ok := r.(NamedRunnable)
+	if !ok {
+		return errors.New("AddOrReplace needs a non-nil NamedRunnable")
+	}
+	name := named.Name()
+	if name == "" {
+		return errors.New("AddOrReplace needs a runnable with a name")
+	}
+	if _, _, err := replacement(name, r, opts); err != nil {
+		return err
+	}
+	for {
+		cm.mu.Lock()
+		_, exists := cm.named[name]
+		cm.mu.Unlock()
+		var err error
+		if exists {
+			err = cm.ReplaceController(name, r, opts...)
+			if errors.Is(err, errNoController) {
+				continue // removed since: this call adds it
+			}
+			return err
+		}
+		if err = cm.Add(r); errors.Is(err, errNameTaken) {
+			continue // added since: this call replaces it
+		}
+		return err
+	}
+}
+
 // ReplaceController implements Manager.
 //
 // The steps, in order: prepare the replacement while the old controller runs
@@ -30,27 +93,17 @@ import (
 // StopController or RemoveController that races with it wins: the replacement
 // is then installed stopped, or discarded with an error.
 func (cm *controllerManager) ReplaceController(name string, r Runnable, opts ...ReplaceOption) error {
-	o := ReplaceOptions{ReconcileAll: true}
-	for _, opt := range opts {
-		opt(&o)
+	o, successor, err := replacement(name, r, opts)
+	if err != nil {
+		return err
 	}
-	next, ok := r.(NamedRunnable)
-	if !ok {
-		return errors.New("the replacement must be a non-nil NamedRunnable")
-	}
-	if next.Name() != name {
-		return fmt.Errorf("the replacement is named %q, not %q", next.Name(), name)
-	}
-	successor, isSuccessor := r.(Successor)
-	if !o.ReconcileAll && !isSuccessor {
-		return fmt.Errorf("cannot skip the objects the old controller received: %T is not a manager.Successor", r)
-	}
+	isSuccessor := successor != nil
 
 	cm.mu.Lock()
 	e, ok := cm.named[name]
 	cm.mu.Unlock()
 	if !ok {
-		return fmt.Errorf("no controller named %q in this manager", name)
+		return fmt.Errorf("%w %q in this manager", errNoController, name)
 	}
 	select {
 	case e.swap <- struct{}{}:
@@ -126,7 +179,7 @@ func (cm *controllerManager) beginReplace(e *runnable, name string, isSuccessor 
 		return false, nil, nil, errors.New("manager is stopping, cannot replace a controller")
 	}
 	if cm.named[name] != e {
-		return false, nil, nil, fmt.Errorf("no controller named %q in this manager", name)
+		return false, nil, nil, fmt.Errorf("%w %q in this manager", errNoController, name)
 	}
 	e.swapping = true
 	if !isSuccessor || !e.running() {
