@@ -59,7 +59,7 @@ func (cm *controllerManager) ReplaceController(name string, r Runnable, opts ...
 		return errors.New("manager is stopping, cannot replace a controller")
 	}
 
-	prepared, prev, ctx, err := cm.beginReplace(e, name, r, isSuccessor)
+	prepared, prev, ctx, err := cm.beginReplace(e, name, isSuccessor)
 	if err != nil {
 		return err
 	}
@@ -119,7 +119,7 @@ func (cm *controllerManager) ReplaceController(name string, r Runnable, opts ...
 // beginReplace checks that e can be replaced by r, marks it as swapping so that
 // nothing else starts it, and says whether the replacement must be prepared:
 // only when the old runnable runs.
-func (cm *controllerManager) beginReplace(e *runnable, name string, r Runnable, isSuccessor bool) (prepare bool, prev Runnable, ctx context.Context, err error) {
+func (cm *controllerManager) beginReplace(e *runnable, name string, isSuccessor bool) (prepare bool, prev Runnable, ctx context.Context, err error) {
 	cm.mu.Lock()
 	defer cm.mu.Unlock()
 	if cm.stopping {
