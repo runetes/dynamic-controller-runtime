@@ -21,6 +21,8 @@ limitations under the License.
 package builder
 
 import (
+	"k8s.io/apimachinery/pkg/labels"
+
 	"github.com/runetes/dynamic-controller-runtime/pkg/predicate"
 )
 
@@ -73,6 +75,42 @@ var (
 	_ ForOption     = &Predicates{}
 	_ OwnsOption    = &Predicates{}
 	_ WatchesOption = &Predicates{}
+)
+
+// WithLabelSelector restricts the watch to the objects sel matches. The API
+// server applies it on the informer's list and watch, so other objects cost no
+// traffic, which a predicate cannot do. Watches with equal selectors on one
+// resource share an informer, other selectors run their own. It is an
+// addition: controller-runtime has no equivalent. A nil or empty selector
+// selects everything.
+func WithLabelSelector(sel labels.Selector) LabelSelector {
+	return LabelSelector{selector: sel}
+}
+
+// LabelSelector is the option WithLabelSelector returns.
+type LabelSelector struct {
+	selector labels.Selector
+}
+
+// ApplyToFor applies this configuration to the given ForInput options.
+func (s LabelSelector) ApplyToFor(opts *ForInput) {
+	opts.selector = s.selector
+}
+
+// ApplyToOwns applies this configuration to the given OwnsInput options.
+func (s LabelSelector) ApplyToOwns(opts *OwnsInput) {
+	opts.selector = s.selector
+}
+
+// ApplyToWatches applies this configuration to the given WatchesInput options.
+func (s LabelSelector) ApplyToWatches(opts untypedWatchesInput) {
+	opts.setLabelSelector(s.selector)
+}
+
+var (
+	_ ForOption     = LabelSelector{}
+	_ OwnsOption    = LabelSelector{}
+	_ WatchesOption = LabelSelector{}
 )
 
 // projectAs is the type of OnlyMetadata.

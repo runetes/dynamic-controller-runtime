@@ -20,6 +20,12 @@ keeps that list equal to the port's actual diff.
   (`For(gvk)`). Anything else fails `Build`. Upstream takes a `client.Object` and
   always asks the scheme. A `*metav1.PartialObjectMetadata` or unstructured object
   must set its kind.
+- `WithLabelSelector(sel labels.Selector)` is an addition, accepted by `For`, `Owns`
+  and `Watches`: the API server applies the selector on the watch's list and watch,
+  so other objects cost no traffic (a predicate still receives them all). Watches
+  on one resource with equal selectors share an informer; another selector runs
+  another informer (see `cache`). Controller-runtime sets selectors cache-wide
+  (`cache.Options.ByObject`), not per watch.
 - Every watch is metadata-only, so `OnlyMetadata` changes nothing and
   `WatchesMetadata` is `Watches`. Handlers and predicates see
   `*metav1.PartialObjectMetadata`.
@@ -228,6 +234,13 @@ keeps that list equal to the port's actual diff.
 - `KindGVK(cache, gvk, handler, predicates...)` and
   `KindGVR(cache, gvr, handler, predicates...)` are additions for a kind known only
   by its GroupVersionKind or GroupVersionResource.
+- `WithLabelSelector(src, sel)` is an addition for the sources above: called
+  before `Start`, it makes the source watch only the objects `sel` matches,
+  applied by the API server (`cache.WithLabelSelector`), and returns `src`; it
+  fails for a source that is not a Kind one. Upstream's sources take predicates
+  only, which filter after the informer has listed and watched everything.
+  Variadic `predicates` leave no room for an option on the constructors, hence a
+  function rather than a parameter.
 - `StoppableSource` (`Stop() error`) is an addition; every Kind source implements
   it. `Stop` releases that source's watch on the shared informer.
 - `ReplacingSource` (`StartReplacing(ctx, queue, prev)`) is an addition, which
@@ -246,8 +259,8 @@ The package keeps upstream's name and `New(cfg *rest.Config, opts Options) (Cach
 signature, but its `Cache` is a different interface: it hands out watches rather
 than reading objects.
 
-- `Cache` holds metadata-only informers, one per GroupVersionResource across all
-  namespaces. Handlers receive `*metav1.PartialObjectMetadata`. Upstream's
+- `Cache` holds metadata-only informers, one per GroupVersionResource and label
+  selector across all namespaces. Handlers receive `*metav1.PartialObjectMetadata`. Upstream's
   `client.Reader` methods (`Get`, `List`), `GetInformer`, `GetInformerForKind`,
   `RemoveInformer`, `IndexField`, `Start` and `WaitForCacheSync` are absent: the
   library ships no client, and an informer belongs to the watches holding it rather
@@ -263,19 +276,29 @@ than reading objects.
   resource version. It is what a controller that replaces another uses to not
   re-reconcile everything; an object created or changed since, or `prev` on a
   restarted informer, is delivered as usual.
+- `Acquire` takes `cache.WithLabelSelector(sel)` as an option: the informer lists
+  and watches with that label selector, applied by the API server. Informers are
+  keyed by resource and selector (its string form): equal selectors share one
+  informer, another selector on the same resource runs another, each
+  reference-counted and stopped with its last watch. Without the option an
+  informer selects everything, as before. Upstream sets selectors for the whole
+  cache (`Options.ByObject`).
 - `ActiveInformers()` (named after crossplane's informer-tracking cache) lists the
-  running informers.
-- `Informers()` is an addition: one `InformerInfo{GVR, Watches, Synced}` per
-  running informer, sorted as `ActiveInformers()`, giving the number of watches
-  holding it and whether it has listed once, so tests and operators can check
-  that an informer starts, is shared and stops with its last watch.
+  running informers, one entry per informer: a resource watched under two
+  selectors appears twice.
+- `Informers()` is an addition: one `InformerInfo{GVR, Selector, Watches, Synced}`
+  per running informer, sorted by resource then selector, giving the label
+  selector (empty for none), the number of watches holding it and whether it has
+  listed once, so tests and operators can check that an informer starts, is
+  shared and stops with its last watch.
 - `RESTMapper()` is an addition: the mapper Kind sources resolve a
   GroupVersionKind with (upstream resolves inside `GetInformer`).
 - `Options` holds only `HTTPClient`, `SyncPeriod` (default 10 hours, as
   upstream) and `Mapper` (default: a discovery mapper that rediscovers on a miss,
   as upstream's dynamic mapper does). There is no `Scheme`, `DefaultNamespaces`, `ByObject`,
-  label or field selector, transform or `DefaultUnsafeDisableDeepCopy`: informers
-  are keyed by GVR, watch every namespace and hold metadata only.
+  field selector, cache-wide label selector, transform or
+  `DefaultUnsafeDisableDeepCopy`: informers are keyed by GVR and label selector
+  (per `Acquire`), watch every namespace and hold metadata only.
 
 ## client
 

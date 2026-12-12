@@ -11,6 +11,7 @@
 package cache
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/discovery/cached/memory"
@@ -67,10 +69,11 @@ type Cache interface {
 	// Releasing reg again is a no-op. Never call it from a handler of the
 	// informer it releases: stopping waits for that handler to return.
 	Release(reg *Registration) error
-	// ActiveInformers lists the resources whose informer is running.
+	// ActiveInformers lists the resources whose informer is running, one entry
+	// per informer: a resource watched under two label selectors appears twice.
 	ActiveInformers() []schema.GroupVersionResource
-	// Informers describes each running informer, sorted by resource as
-	// ActiveInformers is.
+	// Informers describes each running informer, sorted by resource, then
+	// selector.
 	Informers() []InformerInfo
 	// RESTMapper is the mapper sources use to turn a GroupVersionKind into
 	// the GroupVersionResource they acquire.
@@ -82,6 +85,9 @@ type Cache interface {
 type InformerInfo struct {
 	// GVR is the resource the informer lists and watches.
 	GVR schema.GroupVersionResource
+	// Selector is the label selector the API server applies to the informer,
+	// empty when it selects everything.
+	Selector string
 	// Watches is the number of registrations holding the informer, counting
 	// those whose Acquire still waits for the initial list.
 	Watches int
@@ -94,6 +100,21 @@ type AcquireOption func(*acquireOptions)
 
 type acquireOptions struct {
 	skipDeliveredTo *Registration
+	labelSelector   string
+}
+
+// WithLabelSelector restricts the watch to the objects sel matches, applied by
+// the API server on the informer's list and watch, so other objects cost no
+// traffic. Informers are keyed by resource and selector: watches with equal
+// selectors (compared by their string form) share one informer, and another
+// selector on the same resource runs another one, each stopped with its last
+// watch. A nil or empty selector selects everything, as no option does.
+func WithLabelSelector(sel labels.Selector) AcquireOption {
+	return func(o *acquireOptions) {
+		if sel != nil {
+			o.labelSelector = sel.String()
+		}
+	}
 }
 
 // SkipDeliveredTo makes the new handler skip the initial-list add of every
@@ -112,6 +133,7 @@ func SkipDeliveredTo(prev *Registration) AcquireOption {
 // Registration is one watch: an event handler added to a shared informer.
 type Registration struct {
 	gvr      schema.GroupVersionResource
+	selector string
 	owner    *informerCache
 	shared   *sharedInformer
 	handler  toolscache.ResourceEventHandlerRegistration
@@ -214,10 +236,19 @@ func (t *deliveryTracker) OnDelete(obj any) {
 // GVR is the resource this watch observes.
 func (r *Registration) GVR() schema.GroupVersionResource { return r.gvr }
 
+// Selector is the label selector of this watch, empty when it selects everything.
+func (r *Registration) Selector() string { return r.selector }
+
 // HasSynced reports whether the handler has received the informer's initial list.
 func (r *Registration) HasSynced() bool { return r.handler.HasSynced() }
 
-// sharedInformer is the informer of one GVR and the watches holding it.
+// informerKey identifies an informer: a resource under one label selector.
+type informerKey struct {
+	gvr      schema.GroupVersionResource
+	selector string
+}
+
+// sharedInformer is the informer of one informerKey and the watches holding it.
 type sharedInformer struct {
 	informer toolscache.SharedIndexInformer
 	cancel   context.CancelFunc
@@ -267,14 +298,14 @@ type informerCache struct {
 	resync time.Duration
 
 	mu        sync.Mutex
-	informers map[schema.GroupVersionResource]*sharedInformer
+	informers map[informerKey]*sharedInformer
 }
 
 func newInformerCache(client metadata.Interface, resync time.Duration) *informerCache {
 	return &informerCache{
 		client:    client,
 		resync:    resync,
-		informers: make(map[schema.GroupVersionResource]*sharedInformer),
+		informers: make(map[informerKey]*sharedInformer),
 	}
 }
 
@@ -283,7 +314,7 @@ func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionReso
 	for _, opt := range opts {
 		opt(&o)
 	}
-	reg, err := c.register(gvr, handler, o.skipDeliveredTo)
+	reg, err := c.register(informerKey{gvr: gvr, selector: o.labelSelector}, handler, o.skipDeliveredTo)
 	if err != nil {
 		return nil, err
 	}
@@ -295,12 +326,13 @@ func (c *informerCache) Acquire(ctx context.Context, gvr schema.GroupVersionReso
 
 // register adds handler under the lock, so that no Release can stop the
 // informer between its lookup and the handler joining it.
-func (c *informerCache) register(gvr schema.GroupVersionResource, handler toolscache.ResourceEventHandler, prev *Registration) (*Registration, error) {
+func (c *informerCache) register(key informerKey, handler toolscache.ResourceEventHandler, prev *Registration) (*Registration, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	shared, ok := c.informers[gvr]
+	gvr := key.gvr
+	shared, ok := c.informers[key]
 	if !ok {
-		shared = c.start(gvr)
+		shared = c.start(key)
 	}
 	// The snapshot is taken before the handler joins, so every replayed add
 	// it covers is in it.
@@ -312,18 +344,22 @@ func (c *informerCache) register(gvr schema.GroupVersionResource, handler toolsc
 	handle, err := shared.informer.AddEventHandler(tracker)
 	if err != nil {
 		if !ok {
-			c.stopLocked(gvr, shared)
+			c.stopLocked(key, shared)
 		}
 		return nil, fmt.Errorf("add an event handler to the %s informer: %w", gvr, err)
 	}
-	reg := &Registration{gvr: gvr, owner: c, shared: shared, handler: handle, tracker: tracker}
+	reg := &Registration{gvr: gvr, selector: key.selector, owner: c, shared: shared, handler: handle, tracker: tracker}
 	shared.watches[reg] = struct{}{}
 	return reg, nil
 }
 
-func (c *informerCache) start(gvr schema.GroupVersionResource) *sharedInformer {
-	informer := metadatainformer.NewFilteredMetadataInformer(c.client, gvr, metav1.NamespaceAll, c.resync,
-		toolscache.Indexers{toolscache.NamespaceIndex: toolscache.MetaNamespaceIndexFunc}, nil).Informer()
+func (c *informerCache) start(key informerKey) *sharedInformer {
+	var tweak metadatainformer.TweakListOptionsFunc
+	if key.selector != "" {
+		tweak = func(o *metav1.ListOptions) { o.LabelSelector = key.selector }
+	}
+	informer := metadatainformer.NewFilteredMetadataInformer(c.client, key.gvr, metav1.NamespaceAll, c.resync,
+		toolscache.Indexers{toolscache.NamespaceIndex: toolscache.MetaNamespaceIndexFunc}, tweak).Informer()
 	ctx, cancel := context.WithCancel(context.Background())
 	shared := &sharedInformer{
 		informer: informer,
@@ -335,14 +371,14 @@ func (c *informerCache) start(gvr schema.GroupVersionResource) *sharedInformer {
 		defer close(shared.stopped)
 		informer.RunWithContext(ctx)
 	}()
-	c.informers[gvr] = shared
+	c.informers[key] = shared
 	return shared
 }
 
 // stopLocked forgets shared and cancels it; the caller waits on
 // shared.stopped after unlocking.
-func (c *informerCache) stopLocked(gvr schema.GroupVersionResource, shared *sharedInformer) {
-	delete(c.informers, gvr)
+func (c *informerCache) stopLocked(key informerKey, shared *sharedInformer) {
+	delete(c.informers, key)
 	shared.cancel()
 }
 
@@ -361,7 +397,7 @@ func (c *informerCache) Release(reg *Registration) error {
 	err := shared.informer.RemoveEventHandler(reg.handler)
 	last := len(shared.watches) == 0
 	if last {
-		c.stopLocked(reg.gvr, shared)
+		c.stopLocked(informerKey{gvr: reg.gvr, selector: reg.selector}, shared)
 	}
 	c.mu.Unlock()
 
@@ -380,8 +416,8 @@ func (c *informerCache) ActiveInformers() []schema.GroupVersionResource {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	gvrs := make([]schema.GroupVersionResource, 0, len(c.informers))
-	for gvr := range c.informers {
-		gvrs = append(gvrs, gvr)
+	for key := range c.informers {
+		gvrs = append(gvrs, key.gvr)
 	}
 	slices.SortFunc(gvrs, compareGVR)
 	return gvrs
@@ -391,10 +427,12 @@ func (c *informerCache) Informers() []InformerInfo {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	infos := make([]InformerInfo, 0, len(c.informers))
-	for gvr, shared := range c.informers {
-		infos = append(infos, InformerInfo{GVR: gvr, Watches: len(shared.watches), Synced: shared.informer.HasSynced()})
+	for key, shared := range c.informers {
+		infos = append(infos, InformerInfo{GVR: key.gvr, Selector: key.selector, Watches: len(shared.watches), Synced: shared.informer.HasSynced()})
 	}
-	slices.SortFunc(infos, func(a, b InformerInfo) int { return compareGVR(a.GVR, b.GVR) })
+	slices.SortFunc(infos, func(a, b InformerInfo) int {
+		return cmp.Or(compareGVR(a.GVR, b.GVR), strings.Compare(a.Selector, b.Selector))
+	})
 	return infos
 }
 

@@ -69,6 +69,17 @@ returns.
 | An informer stops when its last user goes | `pkg/builder:TestWatchesAddedToALiveControllerStartTheirInformersAndRemovingOneStopsOnlyItsOwn` (with four GVKs, removing the Secret watch stops the Secret informer only, then the others one by one); `pkg/builder:TestEachForOwnsAndWatchesKindHasASyncedInformerOnceTheControllerStarted` (`StopController` stops all four); `pkg/cache:TestReleasingTheLastWatchStopsAndRemovesTheInformer` (informer `IsStopped`, registry empty); `pkg/manager:TestAControllerIsStartedStoppedAndRestartedUnderTheSameName` (`StopController`, `RemoveController`); `pkg/manager:TestGracefulShutdownLetsTheInFlightReconcileFinishWithinTheTimeout` (manager stop) | |
 | A GVK shared by two users keeps its informer until both are gone | `pkg/builder:TestAKindSharedByTwoControllersKeepsItsInformerUntilBothAreGone` (two controllers on Secrets: after `StopController` and after `RemoveController` of one, the informer stays with one watch and delivers to the other; removing the second stops it); `pkg/cache:TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther` (two registrations); `pkg/controller:TestAWatchAddedToARunningControllerAndRemovedStopsReconcilingWhileTheOtherKeepsWorking` (two watches of one controller) | |
 
+A watch can carry a label selector (`cache.WithLabelSelector`,
+`source.WithLabelSelector`, `builder.WithLabelSelector`); informers are keyed by
+resource and selector:
+
+| Item | Covered by | Gap |
+| --- | --- | --- |
+| Two selectors on one resource run two informers; equal selectors share one; no selector is an informer of its own; each stops with its last watch; `Informers()` reports the selector | `pkg/cache:TestTwoSelectorsOnOneResourceRunTwoInformersEachStoppedWithItsLastWatch`, `pkg/cache:TestAnEmptyOrNilSelectorIsNoSelector` (fake client) | |
+| The API server applies the selector: an object outside it produces no event, and each informer stops with its last watch (`ActiveInformers` empty after) | `pkg/cache:TestTheSelectorIsAppliedByTheAPIServerAndEachInformerStopsWithItsLastWatch` (envtest) | |
+| A Kind source passes its selector to `Acquire`; only Kind sources take one | `pkg/source:TestAKindWithALabelSelectorPassesItToTheCacheAndOneWithoutDoesNot`, `pkg/source:TestAKindSourceNamesItsLabelSelector`, `pkg/source:TestOnlyAKindSourceTakesALabelSelector` (the options are opaque to the fake cache: the cache tests check what they do) | |
+| `For` and `Watches` options end up as one informer per selector on a running manager, each controller reconciling only its objects | `pkg/builder:TestControllersWatchingOneKindUnderDifferentLabelSelectorsRunOneInformerEachAndSeeOnlyTheirObjects` (envtest; `Owns` shares the option type and `blder.kind` path) | `Owns` has no test of its own |
+
 A handler that replaces another on a running informer can skip the initial
 list of what the previous one already received (`cache.SkipDeliveredTo`):
 
