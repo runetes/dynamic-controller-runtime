@@ -40,7 +40,7 @@ func TestAcquireSharesOneInformerPerGVR(t *testing.T) {
 	other, err := c.Acquire(t.Context(), secrets, noopHandler())
 	require.NoError(t, err)
 
-	assert.Same(t, c.informers[configMaps].informer, first.shared.informer)
+	assert.Same(t, c.informers[informerKey{gvr: configMaps}].informer, first.shared.informer)
 	assert.Same(t, first.shared, second.shared)
 	assert.ElementsMatch(t, []schema.GroupVersionResource{configMaps, secrets}, c.ActiveInformers())
 	for _, r := range []*Registration{first, second, other} {

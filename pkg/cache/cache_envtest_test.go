@@ -96,6 +96,51 @@ func (c cluster) createConfigMap(t *testing.T, name string) {
 	require.NoError(t, err)
 }
 
+func (c cluster) createLabelledConfigMap(t *testing.T, name, color string) {
+	t.Helper()
+	obj := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "v1",
+		"kind":       "ConfigMap",
+		"metadata": map[string]any{
+			"name": name, "namespace": metav1.NamespaceDefault,
+			"labels": map[string]any{"color": color},
+		},
+	}}
+	_, err := c.client.Resource(configMaps).Namespace(metav1.NamespaceDefault).Create(t.Context(), obj, metav1.CreateOptions{})
+	require.NoError(t, err)
+}
+
+func TestTheSelectorIsAppliedByTheAPIServerAndEachInformerStopsWithItsLastWatch(t *testing.T) {
+	c := startCluster(t)
+	c.createLabelledConfigMap(t, "red-before", "red")
+	c.createLabelledConfigMap(t, "blue-before", "blue")
+	red, blue := newRecorder(), newRecorder()
+	redReg, err := c.cache.Acquire(t.Context(), configMaps, red.handler(), WithLabelSelector(mustSelector(t, "color=red")))
+	require.NoError(t, err)
+	blueReg, err := c.cache.Acquire(t.Context(), configMaps, blue.handler(), WithLabelSelector(mustSelector(t, "color=blue")))
+	require.NoError(t, err)
+	require.NotSame(t, redReg.shared, blueReg.shared)
+	assert.Len(t, c.cache.ActiveInformers(), 2)
+
+	c.createLabelledConfigMap(t, "red-after", "red")
+	c.createLabelledConfigMap(t, "green-after", "green")
+	c.createLabelledConfigMap(t, "blue-after", "blue")
+
+	// Events reach a handler in order, so the last name seen ends each wait.
+	assert.Equal(t, []string{"red-before", "red-after"},
+		red.addedUntil(t, "red-after", "red-before", "blue-before", "green-after", "red-after", "blue-after"))
+	assert.Equal(t, []string{"blue-before", "blue-after"},
+		blue.addedUntil(t, "blue-after", "red-before", "blue-before", "green-after", "red-after", "blue-after"))
+	red.assertNotAddedWithin(t, quietPeriod, "blue-before", "blue-after", "green-after")
+	blue.assertNotAddedWithin(t, quietPeriod, "red-before", "red-after", "green-after")
+
+	require.NoError(t, c.cache.Release(redReg))
+	assert.True(t, redReg.shared.informer.IsStopped())
+	assert.Equal(t, []InformerInfo{{GVR: configMaps, Selector: "color=blue", Watches: 1, Synced: true}}, c.cache.Informers())
+	require.NoError(t, c.cache.Release(blueReg))
+	assert.Empty(t, c.cache.ActiveInformers())
+}
+
 func TestReleasingOneWatchKeepsTheSharedInformerDeliveringToTheOther(t *testing.T) {
 	c := startCluster(t)
 	released, kept := newRecorder(), newRecorder()

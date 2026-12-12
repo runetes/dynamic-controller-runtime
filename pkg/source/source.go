@@ -38,6 +38,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
@@ -159,6 +160,22 @@ func KindGVR(
 	return &kind[client.Object, reconcile.Request]{cache: cache, gvr: gvr, handler: handler, predicates: predicates}
 }
 
+// WithLabelSelector restricts a Kind, KindGVK, KindGVR or TypedKind source to
+// the objects sel matches: the API server applies it on the informer's list and
+// watch (cache.WithLabelSelector), so other objects cost no traffic. It is an
+// addition: upstream's sources take predicates only, and a predicate would
+// still list and watch every object. Call it before Start; it returns src, and
+// an error for a source that is not one of those. A nil or empty selector
+// changes nothing.
+func WithLabelSelector[S any](src S, sel labels.Selector) (S, error) {
+	selectable, ok := any(src).(interface{ setLabelSelector(labels.Selector) })
+	if !ok {
+		return src, fmt.Errorf("%T does not take a label selector: only Kind sources do", src)
+	}
+	selectable.setLabelSelector(sel)
+	return src, nil
+}
+
 // kind watches one resource through the cache. Exactly one of gvk and gvr is
 // set.
 type kind[object client.Object, request comparable] struct {
@@ -167,6 +184,8 @@ type kind[object client.Object, request comparable] struct {
 	gvr        schema.GroupVersionResource
 	handler    handler.TypedEventHandler[object, request]
 	predicates []predicate.TypedPredicate[object]
+	// selector is the label selector of the watch, empty for none; guarded by mu.
+	selector labels.Selector
 
 	mu sync.Mutex
 	// current is the latest run, nil before the first Start.
@@ -254,7 +273,7 @@ func (k *kind[object, request]) start(ctx context.Context, queue workqueue.Typed
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.current != nil && !closed(k.current.done) {
-		return fmt.Errorf("%s is already running", k)
+		return fmt.Errorf("%s is already running", k.describeLocked())
 	}
 	run := &kindRun{
 		startedErr: make(chan error, 1), // buffered so that the goroutine never blocks on a WaitForSync nobody calls
@@ -275,7 +294,11 @@ func (k *kind[object, request]) run(ctx context.Context, run *kindRun, queue wor
 		return
 	}
 	var opts []cache.AcquireOption
-	if prev := previousRegistration(run.prev, gvr); prev != nil {
+	selector := k.labelSelector()
+	if selector != nil {
+		opts = append(opts, cache.WithLabelSelector(selector))
+	}
+	if prev := previousRegistration(run.prev, gvr, selector); prev != nil {
 		opts = append(opts, cache.SkipDeliveredTo(prev))
 	}
 	reg, err := k.cache.Acquire(ctx, gvr, newEventHandler(ctx, queue, k.handler, k.predicates), opts...)
@@ -291,12 +314,34 @@ func (k *kind[object, request]) run(ctx context.Context, run *kindRun, queue wor
 	run.releaseErr = k.cache.Release(reg)
 }
 
+func (k *kind[object, request]) setLabelSelector(sel labels.Selector) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.selector = sel
+}
+
+// labelSelector is the selector set by WithLabelSelector, nil when it selects
+// everything.
+func (k *kind[object, request]) labelSelector() labels.Selector {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.selector == nil || k.selector.Empty() {
+		return nil
+	}
+	return k.selector
+}
+
 // previousRegistration is the registration of the first of prev that watches
-// gvr, nil when none does.
-func previousRegistration(prev []any, gvr schema.GroupVersionResource) *cache.Registration {
+// gvr under selector, nil when none does: another selector is another informer,
+// whose delivered objects say nothing about this one's.
+func previousRegistration(prev []any, gvr schema.GroupVersionResource, selector labels.Selector) *cache.Registration {
+	want := ""
+	if selector != nil {
+		want = selector.String()
+	}
 	for _, p := range prev {
 		if o, ok := p.(registrationOwner); ok {
-			if reg := o.registration(); reg != nil && reg.GVR() == gvr {
+			if reg := o.registration(); reg != nil && reg.GVR() == gvr && reg.Selector() == want {
 				return reg
 			}
 		}
@@ -373,10 +418,21 @@ func (k *kind[object, request]) Stop() error {
 }
 
 func (k *kind[object, request]) String() string {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.describeLocked()
+}
+
+// describeLocked is String for a caller holding k.mu.
+func (k *kind[object, request]) describeLocked() string {
+	what := k.gvk.String()
 	if !k.gvr.Empty() {
-		return fmt.Sprintf("kind source: %s", k.gvr)
+		what = k.gvr.String()
 	}
-	return fmt.Sprintf("kind source: %s", k.gvk)
+	if k.selector != nil && !k.selector.Empty() {
+		return fmt.Sprintf("kind source: %s (%s)", what, k.selector)
+	}
+	return fmt.Sprintf("kind source: %s", what)
 }
 
 var _ Source = Func(nil)

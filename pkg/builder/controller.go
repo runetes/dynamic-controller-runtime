@@ -34,6 +34,7 @@ import (
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/klog/v2"
@@ -79,6 +80,7 @@ func TypedControllerManagedBy[request comparable](m manager.Manager) *TypedBuild
 type ForInput struct {
 	object     any
 	predicates []predicate.Predicate
+	selector   labels.Selector
 	err        error
 }
 
@@ -107,6 +109,7 @@ type OwnsInput struct {
 	matchEveryOwner bool
 	object          any
 	predicates      []predicate.Predicate
+	selector        labels.Selector
 }
 
 // Owns defines types of Objects being *generated* by the ControllerManagedBy, and configures the ControllerManagedBy to respond to
@@ -130,6 +133,7 @@ func (blder *TypedBuilder[request]) Owns(object any, opts ...OwnsOption) *TypedB
 
 type untypedWatchesInput interface {
 	setPredicates([]predicate.Predicate)
+	setLabelSelector(labels.Selector)
 }
 
 // WatchesInput represents the information set by Watches method.
@@ -137,6 +141,11 @@ type WatchesInput[request comparable] struct {
 	obj        any
 	handler    handler.TypedEventHandler[client.Object, request]
 	predicates []predicate.Predicate
+	selector   labels.Selector
+}
+
+func (w *WatchesInput[request]) setLabelSelector(sel labels.Selector) {
+	w.selector = sel
 }
 
 func (w *WatchesInput[request]) setPredicates(predicates []predicate.Predicate) {
@@ -324,7 +333,11 @@ func (blder *TypedBuilder[request]) doWatch() ([]source.TypedSource[request], er
 		if err != nil {
 			return nil, err
 		}
-		srcs = append(srcs, blder.kind(forGVK, hdler, blder.forInput.predicates))
+		src, err := blder.kind(forGVK, hdler, blder.forInput.predicates, blder.forInput.selector)
+		if err != nil {
+			return nil, err
+		}
+		srcs = append(srcs, src)
 	}
 
 	// Watches the managed types
@@ -344,7 +357,11 @@ func (blder *TypedBuilder[request]) doWatch() ([]source.TypedSource[request], er
 		if err != nil {
 			return nil, err
 		}
-		srcs = append(srcs, blder.kind(gvk, hdler, own.predicates))
+		src, err := blder.kind(gvk, hdler, own.predicates, own.selector)
+		if err != nil {
+			return nil, err
+		}
+		srcs = append(srcs, src)
 	}
 
 	// Do the watch requests
@@ -359,7 +376,11 @@ func (blder *TypedBuilder[request]) doWatch() ([]source.TypedSource[request], er
 		if isNil(w.handler) {
 			return nil, fmt.Errorf("Watches(%s) must have a non-nil handler", gvk)
 		}
-		srcs = append(srcs, blder.kind(gvk, w.handler, w.predicates))
+		src, err := blder.kind(gvk, w.handler, w.predicates, w.selector)
+		if err != nil {
+			return nil, err
+		}
+		srcs = append(srcs, src)
 	}
 	for _, src := range blder.rawSources {
 		if isNil(src) {
@@ -370,13 +391,14 @@ func (blder *TypedBuilder[request]) doWatch() ([]source.TypedSource[request], er
 }
 
 // kind returns the metadata-only source of gvk with the global predicates
-// followed by predicates.
-func (blder *TypedBuilder[request]) kind(gvk schema.GroupVersionKind, hdler handler.TypedEventHandler[client.Object, request], predicates []predicate.Predicate) source.TypedSource[request] {
+// followed by predicates, restricted to selector when it is not nil.
+func (blder *TypedBuilder[request]) kind(gvk schema.GroupVersionKind, hdler handler.TypedEventHandler[client.Object, request], predicates []predicate.Predicate, selector labels.Selector) (source.TypedSource[request], error) {
 	allPredicates := append([]predicate.Predicate(nil), blder.globalPredicates...)
 	allPredicates = append(allPredicates, predicates...)
 	obj := &metav1.PartialObjectMetadata{}
 	obj.SetGroupVersionKind(gvk)
-	return source.TypedKind[client.Object, request](blder.mgr.GetCache(), obj, hdler, allPredicates...)
+	src := source.TypedKind[client.Object, request](blder.mgr.GetCache(), obj, hdler, allPredicates...)
+	return source.WithLabelSelector[source.TypedSource[request]](src, selector)
 }
 
 // requestHandler returns h, which enqueues reconcile.Requests, as a handler of

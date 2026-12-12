@@ -18,11 +18,15 @@ and stop at runtime (kro-style reference-counted metadata informers).
   changes in `diff main.go`/`diff controller.go` fences, and
   `TestThePortDiffersFromUpstreamOnlyAsTheGuideSays` (`internal/portdiff`) fails when
   they disagree. A library change that changes the port updates those fences.
-- Informers are metadata-only, one per GVR, reference-counted; the library ships no client.
-  `pkg/cache`: `Acquire` adds a handler (starting the GVR's informer), `Release`
+- Informers are metadata-only, one per GVR and label selector, reference-counted;
+  the library ships no client.
+  `pkg/cache`: `Acquire` adds a handler (starting the informer of its GVR and
+  `WithLabelSelector`, applied by the API server), `Release`
   removes it and stops the informer with its last watch; `ActiveInformers` lists
-  the running ones, for tests that check nothing leaks; `Informers` adds each
-  one's watch count and sync state; `RESTMapper` maps GVKs.
+  the running ones (a GVR once per selector), for tests that check nothing leaks;
+  `Informers` adds each one's selector, watch count and sync state; `RESTMapper`
+  maps GVKs. `source.WithLabelSelector` and `builder.WithLabelSelector` carry the
+  selector from a Kind source and from `For`/`Owns`/`Watches`.
 - `pkg/source`: `Kind`/`KindGVK`/`KindGVR` acquire a watch from the cache and are
   `StoppableSource`s (`Stop` releases it). `pkg/controller`: `Watch` returns a
   `WatchHandle`, `Unwatch` stops that source; `Start` stops every watch, then

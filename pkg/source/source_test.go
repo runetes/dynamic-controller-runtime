@@ -4,6 +4,7 @@ package source_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	toolscache "k8s.io/client-go/tools/cache"
@@ -40,7 +42,10 @@ type fakeCache struct {
 	mu       sync.Mutex
 	handlers map[*cache.Registration]toolscache.ResourceEventHandler
 	acquired []schema.GroupVersionResource
-	released int
+	// optionCounts is the number of options of each Acquire; the options are
+	// opaque, so the cache's own tests check what they do.
+	optionCounts []int
+	released     int
 	// block, when set, makes Acquire wait for ctx to end, as a cache does
 	// for a resource the API server does not serve.
 	block bool
@@ -52,7 +57,7 @@ func newFakeCache() *fakeCache {
 	return &fakeCache{mapper: mapper, handlers: map[*cache.Registration]toolscache.ResourceEventHandler{}}
 }
 
-func (c *fakeCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler, _ ...cache.AcquireOption) (*cache.Registration, error) {
+func (c *fakeCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource, h toolscache.ResourceEventHandler, opts ...cache.AcquireOption) (*cache.Registration, error) {
 	if c.block {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -62,6 +67,7 @@ func (c *fakeCache) Acquire(ctx context.Context, gvr schema.GroupVersionResource
 	reg := &cache.Registration{}
 	c.handlers[reg] = h
 	c.acquired = append(c.acquired, gvr)
+	c.optionCounts = append(c.optionCounts, len(opts))
 	return reg, nil
 }
 
@@ -132,6 +138,42 @@ func TestKindGVRAcquiresTheResourceAndEnqueuesItsEvents(t *testing.T) {
 	assert.Equal(t, []schema.GroupVersionResource{configMaps}, c.acquired)
 	got, _ := q.Get()
 	assert.Equal(t, request("one"), got)
+}
+
+func TestAKindWithALabelSelectorPassesItToTheCacheAndOneWithoutDoesNot(t *testing.T) {
+	sel, err := labels.Parse("color=red")
+	require.NoError(t, err)
+	selected := func(src source.SyncingSource) source.SyncingSource {
+		got, err := source.WithLabelSelector(src, sel)
+		require.NoError(t, err)
+		return got
+	}
+	c := newFakeCache()
+	q := newQueue(t)
+
+	startSynced(t, selected(source.KindGVR(c, configMaps, &handler.EnqueueRequestForObject{})), q)
+	startSynced(t, selected(source.KindGVK(c, configMapGVK, &handler.EnqueueRequestForObject{})), q)
+	startSynced(t, source.KindGVR(c, configMaps, &handler.EnqueueRequestForObject{}), q)
+	empty, err := source.WithLabelSelector(source.KindGVR(c, configMaps, &handler.EnqueueRequestForObject{}), labels.Everything())
+	require.NoError(t, err)
+	startSynced(t, empty, q)
+
+	assert.Equal(t, []int{1, 1, 0, 0}, c.optionCounts, "the selector is an option of Acquire, an empty one is none")
+}
+
+func TestAKindSourceNamesItsLabelSelector(t *testing.T) {
+	sel, err := labels.Parse("color=red")
+	require.NoError(t, err)
+	src, err := source.WithLabelSelector(source.KindGVR(newFakeCache(), configMaps, &handler.EnqueueRequestForObject{}), sel)
+	require.NoError(t, err)
+
+	assert.Contains(t, src.(fmt.Stringer).String(), "color=red")
+}
+
+func TestOnlyAKindSourceTakesALabelSelector(t *testing.T) {
+	_, err := source.WithLabelSelector(source.Func(func(context.Context, workqueue.TypedRateLimitingInterface[reconcile.Request]) error { return nil }), labels.Everything())
+
+	assert.Error(t, err)
 }
 
 func TestKindResolvesTheObjectGVKThroughTheCacheMapper(t *testing.T) {

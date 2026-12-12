@@ -43,7 +43,9 @@ including the race and informer-lifecycle suites, are described in
 controller-runtime namesakes over `pkg/client.Object`, so they work on
 `*unstructured.Unstructured` and `*metav1.PartialObjectMetadata` objects.
 `handler.EnqueueRequestForOwnerGVK` enqueues owners known only by their GVK.
-`pkg/cache` holds reference-counted metadata informers, `pkg/source` and
+`pkg/cache` holds reference-counted metadata informers, one per resource and
+label selector (`builder.WithLabelSelector` restricts a watch at the API
+server), `pkg/source` and
 `pkg/controller` add and remove watches on a running controller, and
 `pkg/manager` runs controllers with Lease leader election and starts, stops and
 restarts each one by name (`StartController`, `StopController`,
