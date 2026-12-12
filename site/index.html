@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>dynamic-controller-runtime: controller-runtime with controllers that start and stop</title>
+  <meta name="description" content="controller-runtime's API for Go operators that start, stop and replace controllers and their watches while the manager runs.">
+  <meta name="theme-color" content="#1f9f74">
+  <link rel="canonical" href="https://dynamic-controller-runtime.runetes.dev/">
+  <link rel="icon" href="https://runetes.dev/assets/rune.svg" type="image/svg+xml">
+  <link rel="preload" href="https://runetes.dev/assets/fonts/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="https://runetes.dev/assets/fonts.css">
+  <link rel="stylesheet" href="https://runetes.dev/assets/style.css">
+  <link rel="stylesheet" href="https://runetes.dev/assets/docs.css">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="dynamic-controller-runtime: controller-runtime with controllers that start and stop">
+  <meta property="og:description" content="Add, stop, restart and replace controllers and watches on a running manager, with controller-runtime's builder, handler and predicate API.">
+  <meta property="og:url" content="https://dynamic-controller-runtime.runetes.dev/">
+  <meta property="og:image" content="https://runetes.dev/assets/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <script src="https://runetes.dev/assets/projects.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="https://runetes.dev/" aria-label="Runetes home">
+        <img src="https://runetes.dev/assets/rune.svg" alt="" width="24" height="24">
+        Runetes
+      </a>
+      <nav class="site-nav" aria-label="Main">
+        <a href="https://runetes.dev/#writing">Writing</a>
+        <a href="https://runetes.dev/#open-source">Open source</a>
+      </nav>
+      <a class="button small" href="https://github.com/runetes/dynamic-controller-runtime">GitHub</a>
+    </div>
+  </header>
+
+  <main id="main">
+    <section class="docs-hero">
+      <div class="wrap">
+        <div>
+          <h1>dynamic-controller-runtime</h1>
+          <p class="lede">A Go library with controller-runtime's API, for operators that cannot name the kinds they watch at compile time. Controllers and their watches start, stop, restart and are replaced while the manager runs.</p>
+          <div class="actions">
+            <a class="button primary" href="#start">Get started</a>
+            <a class="button" href="https://github.com/runetes/dynamic-controller-runtime">View the source</a>
+          </div>
+          <p class="origin"><span class="level experimental">Experimental</span> No tagged release: any commit may change any API. Apache-2.0. It borrows code from controller-runtime, kro and crossplane, all Apache-2.0, and keeps their notices.</p>
+        </div>
+        <figure class="terminal">
+          <figcaption>stop a controller, start it again</figcaption>
+<pre><span class="prompt">$ </span>go get github.com/runetes/dynamic-controller-runtime@main
+<span class="note">// in your program</span>
+mgr.StopController("foo")
+mgr.StartController("foo")
+mgr.RemoveController("foo")</pre>
+        </figure>
+      </div>
+    </section>
+
+    <div class="wrap docs">
+      <nav class="toc" aria-label="On this page">
+        <h2>On this page</h2>
+        <ol>
+          <li><a href="#why">Why it exists</a></li>
+          <li><a href="#how">How it works</a></li>
+          <li><a href="#start">Get started</a></li>
+          <li><a href="#use">Change controllers at runtime</a></li>
+          <li><a href="#migrate">Migrate from controller-runtime</a></li>
+          <li><a href="#limits">Limits</a></li>
+          <li><a href="#develop">Develop</a></li>
+        </ol>
+      </nav>
+
+      <article class="doc">
+        <section id="why">
+          <h2>Why it exists</h2>
+          <p>controller-runtime has no way to stop a single controller or a single watch. A controller name stays taken for the life of the process, and removing an informer stops it for everyone who shares it. An operator that creates controllers from custom resources, such as a meta-controller, ends up restarting itself to change what it watches.</p>
+          <p>This library keeps controller-runtime's package names and signatures, so existing reconcilers, handlers and predicates carry over, and adds the lifecycle calls it lacks. It does not import <code>sigs.k8s.io/controller-runtime</code>, and a CI check fails if that package enters the module graph.</p>
+        </section>
+
+        <section id="how">
+          <h2>How it works</h2>
+          <ol class="steps">
+            <li><strong>Metadata informers.</strong> The cache runs one metadata-only informer per resource, shared by every watch on it. Handlers and predicates see <code>*metav1.PartialObjectMetadata</code>, and a reconciler reads the full object itself: the library ships no client.</li>
+            <li><strong>Reference counting.</strong> A watch acquires its informer from the cache and releases it when it stops. The informer stops with its last watch, and a kind two controllers share keeps its informer until both are gone.</li>
+            <li><strong>Named controllers.</strong> The manager starts, stops and restarts each controller by name. Leader election uses a Lease: controllers that need it start once the manager is elected.</li>
+            <li><strong>Kinds by GVK.</strong> <code>For</code>, <code>Owns</code> and <code>Watches</code> take an object or a <code>schema.GroupVersionKind</code>, and <code>handler.EnqueueRequestForOwnerGVK</code> enqueues owners known only by their GVK, so no Go type is needed.</li>
+          </ol>
+        </section>
+
+        <section id="start">
+          <h2>Get started</h2>
+          <p>The module is <code>github.com/runetes/dynamic-controller-runtime</code> and needs Go 1.27 and k8s.io v0.37. There is no tagged release, so depend on a commit:</p>
+<pre><code><span class="prompt">$ </span>go get github.com/runetes/dynamic-controller-runtime@main</code></pre>
+          <p>Set up a manager and a builder the way you would with controller-runtime. This is the shape of <a href="https://github.com/runetes/dynamic-controller-runtime/blob/main/examples/builtins/main.go">examples/builtins</a>, controller-runtime's ReplicaSet example ported to this library:</p>
+<pre><code>mgr, err := manager.New(config.GetConfigOrDie(), manager.Options{})
+if err != nil { /* ... */ }
+
+err = builder.
+    ControllerManagedBy(mgr).
+    Named("foo-controller").
+    WatchesRawSource(source.KindGVK(mgr.GetCache(),
+        appsv1.SchemeGroupVersion.WithKind("ReplicaSet"),
+        &amp;handler.EnqueueRequestForObject{})).
+    Complete(reconciler)
+
+err = mgr.Start(signals.SetupSignalHandler())</code></pre>
+        </section>
+
+        <section id="use">
+          <h2>Change controllers at runtime</h2>
+          <p>Each call below takes a controller name and may run while <code>mgr.Start</code> is running.</p>
+          <div class="table">
+            <table>
+              <thead><tr><th scope="col">Call</th><th scope="col">What it does</th></tr></thead>
+              <tbody>
+                <tr><td><code>StopController(name)</code></td><td>Ends the controller's context and returns when its <code>Start</code> has returned. Its watches are released, so informers nothing else uses stop. The name stays taken.</td></tr>
+                <tr><td><code>StartController(name)</code></td><td>Starts a stopped controller again under the same name.</td></tr>
+                <tr><td><code>RemoveController(name)</code></td><td>Stops the controller and frees the name.</td></tr>
+                <tr><td><code>ReplaceController(name, r, opts...)</code></td><td>Swaps a running controller for one built with <code>controller.NewUnmanaged</code>. The replacement's watches start first on the same informers, so a shared informer never stops, and requests the old controller had queued carry over. The name is never free in between.</td></tr>
+                <tr><td><code>AddOrReplace(r, opts...)</code></td><td>Replaces the controller of that name, or adds it when there is none. For code that does not know whether the controller exists.</td></tr>
+                <tr><td><code>Builder.Replace</code>, <code>Builder.AddOrReplace</code></td><td>The same two operations, built from <code>For</code>, <code>Owns</code> and <code>Watches</code> instead of a controller you made yourself.</td></tr>
+                <tr><td><code>controller.Watch</code>, <code>Unwatch</code></td><td>Add or remove one watch on a running controller. <code>Watch</code> returns a handle to pass to <code>Unwatch</code>.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>A replacement reconciles every existing object by default. <code>WithReconcileAll(false)</code> skips the objects the old controller already received, at their current version.</p>
+          <div class="aside"><p>Never call <code>StopController</code>, <code>RemoveController</code>, <code>ReplaceController</code> or <code>AddOrReplace</code> from the <code>Reconcile</code> of the controller it acts on: stopping waits for the reconcile to return. Likewise, never call <code>Unwatch</code> from an event handler of the informer it may stop.</p></div>
+        </section>
+
+        <section id="migrate">
+          <h2>Migrate from controller-runtime</h2>
+          <p>Migrating is mostly an import-path change, from <code>sigs.k8s.io/controller-runtime/pkg/&lt;name&gt;</code> to <code>github.com/runetes/dynamic-controller-runtime/pkg/&lt;name&gt;</code>. The packages are <code>builder</code>, <code>cache</code>, <code>client/config</code>, <code>controller</code>, <code>event</code>, <code>handler</code>, <code>log</code>, <code>manager</code>, <code>manager/signals</code>, <code>metrics</code>, <code>predicate</code>, <code>reconcile</code> and <code>source</code>.</p>
+          <p>The differences are listed package by package, with the reason for each, in <a href="https://github.com/runetes/dynamic-controller-runtime/blob/main/docs/migration.md">docs/migration.md</a>. The ported ReplicaSet example lists each line it changes beyond imports, and a test fails when that list and the port disagree.</p>
+        </section>
+
+        <section id="limits">
+          <h2>Limits</h2>
+          <ul>
+            <li>The manager has no client, no field indexer, no event recorders, and no metrics, health, pprof or webhook servers. Run those on a controller-runtime manager and <code>Add</code> this manager to it.</li>
+            <li>Every watch is metadata-only, so <code>OnlyMetadata</code> changes nothing.</li>
+            <li>Controller names are unique per manager, and there are no global controller options: set <code>GroupKindConcurrency</code> and <code>CacheSyncTimeout</code> per controller through <code>WithOptions</code>.</li>
+            <li>There is no tagged release and no compatibility promise.</li>
+          </ul>
+        </section>
+
+        <section id="develop">
+          <h2>Develop</h2>
+<pre><code><span class="prompt">$ </span>make test
+<span class="prompt">$ </span>make check-deps</code></pre>
+          <p><code>make test</code> runs a gofmt check, <code>go vet</code> and <code>go test -race ./...</code> against envtest, and installs <code>setup-envtest</code> and the etcd and kube-apiserver binaries under <code>bin/</code> on first run. <code>make check-deps</code> fails if controller-runtime enters the dependency graph.</p>
+          <p><a href="https://github.com/runetes/dynamic-controller-runtime/blob/main/docs/testing.md">docs/testing.md</a> maps what the library promises, controllers created, changed and deleted on a running manager and an informer per kind that runs exactly as long as something uses it, to the tests that assert it, including the concurrency suite under <code>-race</code>.</p>
+        </section>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <div>
+        <img src="https://runetes.dev/assets/rune.svg" alt="" width="32" height="32">
+        <p>Runetes comes from <b>ᚱ</b> Raidho, the rune of the journey, and <i>-netes</i>, for the platforms we ran.</p>
+      </div>
+      <ul>
+        <li><a href="https://runetes.dev/">runetes.dev</a></li>
+        <li><a href="https://github.com/runetes/dynamic-controller-runtime/issues">Report an issue</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>
