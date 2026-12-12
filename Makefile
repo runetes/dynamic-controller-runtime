@@ -8,7 +8,12 @@ LOCALBIN ?= $(CURDIR)/bin
 SETUP_ENVTEST := $(LOCALBIN)/setup-envtest-$(SETUP_ENVTEST_VERSION)
 GOTEST_FLAGS ?=
 
-.PHONY: test fmt-check vet check-deps envtest
+.PHONY: test verify fmt-check vet check-deps envtest
+
+# The fast offline checks: no envtest binaries and no network. `make test` adds
+# the race-enabled suite against etcd and kube-apiserver.
+verify: fmt-check vet check-deps
+	go build ./...
 
 # The assets path is captured first so that a failing setup-envtest stops here
 # instead of running the tests with an empty KUBEBUILDER_ASSETS.

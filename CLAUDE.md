@@ -52,6 +52,8 @@ and stop at runtime (kro-style reference-counted metadata informers).
 - `make test`: gofmt check, `go vet`, `go test -race ./...` with
   `KUBEBUILDER_ASSETS` set to the envtest binaries (`make envtest` installs them
   under `bin/`). A plain `go test ./...` fails envtest tests instead of skipping them.
+- `make verify`: the fast offline checks (gofmt, `go vet`, `check-deps`, `go build`),
+  no envtest binaries or network; run before stopping.
 - `make check-deps`: the controller-runtime guard above.
 - `internal/testenv.Start(t)` runs etcd and kube-apiserver for one test and
   returns a `*rest.Config` with admin rights.
